@@ -43,6 +43,14 @@ def request_json(
             if retryable and attempt < retries:
                 wait = backoff
                 retry_after = err.headers.get("Retry-After")
+                if not retry_after and err.code == 429:  # Discord puts the wait in the body, not in a header
+                    try:
+                        raw_body = err.read()
+                        if raw_body[:2] == b"\x1f\x8b":
+                            raw_body = gzip.decompress(raw_body)
+                        retry_after = json.loads(raw_body).get("retry_after")
+                    except (ValueError, AttributeError, OSError):
+                        retry_after = None
                 if retry_after:  # the server says exactly how long (Discord: usually under a second)
                     try:
                         wait = max(1.0, float(retry_after))

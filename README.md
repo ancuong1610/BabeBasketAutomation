@@ -13,7 +13,7 @@
 
 **babe basket** sells German drugstore products (dm, Rossmann) to young Vietnamese women. This repository
 handles the shop's daily posting:
-- it picks 11 good products every morning;
+- it picks 10 good products every morning;
 - it writes captions in the shop's voice and works out a sale price in VND;
 - it makes a post image and, where it helps, a carousel of real shop photos;
 - it publishes to Threads, Instagram and Facebook.
@@ -27,14 +27,13 @@ handles the shop's daily posting:
 ### 1. 07:00: today's picks arrive as caption cards
 
 The bot reads dm and Rossmann (prices, ratings, review texts and the public Rossmann offers) and picks
-11 products for the day:
+10 products for the day:
 
 | Group | Per day | Bar |
 |---|---|---|
 | Hair: shampoo, conditioner, masks, leave-in, oils, styling | 5 | 4.0★, 10 reviews |
 | Body: lotion, deo, hand and foot care, shower gel, scrub, bath, intimate wash | 3 | 4.0★, 10 reviews |
 | Extra: sun care, skincare, beauty supplements, gift sets, men's products | 2 | 4.5★, 100 reviews |
-| Make-up: coloured lip products | 1 | 4.0★, 10 reviews |
 
 The picks follow a few rules:
 - A shampoo is posted together with its matching conditioner from the same line, both in one post.
@@ -127,7 +126,9 @@ Requirements:
 | Other commands | What they do |
 |---|---|
 | `scrape`, `shortlist`, `draft`, `post` | the steps of `daily`, one at a time |
-| `publish` | post the drafts whose caption and image are both approved |
+| `publish` | post the drafts whose caption and image are both approved and whose random slot has come |
+| `forum-setup` | add the status tags and guide text to the review forum (once) |
+| `queue` | count approved posts waiting to be published, with their slots |
 | `costs [--days 30]` | what the AI calls cost, per stage and draft |
 | `notify "…"` | send a message to the approval channel |
 | `gemini-login`, `gemini-test` | sign in to Gemini in Chrome; make one test image |

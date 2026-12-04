@@ -1,0 +1,108 @@
+"""Forum review: one post per draft, status as a tag, short notices deleted, a pinned dashboard."""
+
+import json
+import unittest
+from unittest import mock
+
+from babebasket import cli, db, discord
+
+FORUM = "500"
+CFG = {"discord": {"channel_id": "100", "owner_user_ids": [], "forum_channel_id": FORUM},
+       "image": {"default_style": "k0"}}
+TAGS = {"Chờ duyệt": "t1", "Chờ ảnh": "t2", "Trong kho": "t3", "Đã đăng": "t4", "Lỗi đăng": "t5", "Đã bỏ": "t6"}
+
+
+def drafted(conn):
+    payload = {"product": {"store": "dm", "product_id": "p1", "brand": "Balea", "name": "Haaröl"},
+               "quote": {}, "warnings": [], "draft": {"captions": [{"style": "a", "text": "x"}, {"style": "b", "text": "y"}]}}
+    draft_id = db.add_draft(conn, "dm", "p1", payload)
+    return draft_id
+
+
+class ForumTest(unittest.TestCase):
+    def setUp(self):
+        self.conn = db.connect(":memory:")
+        self.addCleanup(self.conn.close)
+        discord._TAG_IDS[FORUM] = dict(TAGS)
+        self.addCleanup(discord._TAG_IDS.clear)
+        self.calls = []
+        self.enterContext(mock.patch.object(discord, "_call", side_effect=self.api))
+        self.enterContext(mock.patch.object(discord.time, "sleep"))
+        self.enterContext(mock.patch.object(cli.time, "sleep"))
+        self.enterContext(mock.patch.object(discord, "build_card", return_value={"content": "card"}))
+
+    def api(self, method, path, body=None):
+        self.calls.append((method, path, body))
+        if method == "POST" and path == f"/channels/{FORUM}/threads":
+            return {"id": "777"}
+        if method == "POST" and path.endswith("/messages"):
+            return {"id": f"m{len(self.calls)}"}
+        return {}
+
+    def row(self, draft_id):
+        r = self.conn.execute("SELECT status, discord_message_id, payload FROM drafts WHERE id = ?", (draft_id,)).fetchone()
+        return r["status"], r["discord_message_id"], json.loads(r["payload"])
+
+    def test_new_draft_becomes_a_tagged_forum_post(self):
+        draft_id = drafted(self.conn)
+        cli.cmd_post(CFG, self.conn)
+        status, message, payload = self.row(draft_id)
+        self.assertEqual((status, message, payload["thread_id"], payload["forum"]), ("pending", "777", "777", True))
+        post = next(c for c in self.calls if c[1] == f"/channels/{FORUM}/threads")
+        self.assertEqual(post[2]["applied_tags"], ["t1"])
+        self.assertTrue(post[2]["name"].startswith(f"#{draft_id} · Balea"))
+        self.assertIn(("PUT", "/channels/777/messages/777/reactions/%E2%9C%85/@me", None), self.calls)
+        self.assertFalse(any("/channels/100/" in c[1] for c in self.calls))   # nothing in the approval channel
+
+    def test_caption_decision_is_read_in_the_post_and_the_ack_is_short_lived(self):
+        draft_id = drafted(self.conn)
+        cli.cmd_post(CFG, self.conn)
+        with mock.patch.object(discord, "read_decision", return_value={"status": "rejected", "caption": None}) as read:
+            cli.cmd_check(CFG, self.conn)
+        self.assertEqual(read.call_args.args[:2], ("777", "777"))
+        self.assertEqual(self.row(draft_id)[0], "rejected")
+        notice = self.conn.execute("SELECT channel, delete_at FROM notices").fetchone()
+        self.assertEqual(notice["channel"], "777")
+        self.calls.clear()
+        self.assertEqual(cli.sweep_notices(self.conn, now="2999-01-01T00:00:00+00:00"), 1)
+        self.assertEqual(self.calls[0][0], "DELETE")
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM notices").fetchone()[0], 0)
+
+    def test_tags_follow_status_and_finished_posts_are_archived(self):
+        draft_id = drafted(self.conn)
+        cli.cmd_post(CFG, self.conn)
+        db.set_status(self.conn, draft_id, "ready")
+        self.calls.clear()
+        cli.sync_forum(CFG, self.conn)
+        self.assertEqual(self.calls, [("PATCH", "/channels/777", {"applied_tags": ["t3"]})])
+        cli.sync_forum(CFG, self.conn)                       # unchanged: no call
+        self.assertEqual(len(self.calls), 1)
+        db.set_status(self.conn, draft_id, "published")
+        self.calls.clear()
+        cli.sync_forum(CFG, self.conn)
+        self.assertEqual(self.calls, [("PATCH", "/channels/777", {"archived": False, "applied_tags": ["t4"]}),
+                                      ("PATCH", "/channels/777", {"archived": True})])
+
+    def test_dashboard_is_one_post_edited_only_on_change(self):
+        drafted(self.conn)
+        cli.cmd_post(CFG, self.conn)
+        self.calls.clear()
+        cli.update_dashboard(CFG, self.conn)
+        self.assertIn("Chờ duyệt caption: **1**", self.calls[0][2]["message"]["content"])
+        self.assertIn(("PATCH", "/channels/777", {"flags": 2}), self.calls)
+        self.calls.clear()
+        cli.update_dashboard(CFG, self.conn)
+        self.assertEqual(self.calls, [])                       # same text: nothing sent
+
+    def test_without_forum_cards_go_to_the_channel_as_before(self):
+        draft_id = drafted(self.conn)
+        cfg = {**CFG, "discord": {"channel_id": "100", "owner_user_ids": []}}
+        cli.cmd_post(cfg, self.conn)
+        self.assertEqual(self.row(draft_id)[1], "m1")
+        self.assertNotIn("forum", self.row(draft_id)[2])
+        cli.sync_forum(cfg, self.conn)
+        cli.update_dashboard(cfg, self.conn)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -36,6 +36,26 @@ summary to **#posted** with the caption choice, image version, and links or erro
 platform. A reply on the caption card points to **#posted**. The bot tries to archive the thread
 after publishing or rejection.
 
+### Review forum
+
+With `[discord] forum_channel_id` set, every new draft is a post in that forum instead of a card in the approval
+channel. The post's first message is the caption card; the image card and its edits follow inside the same post.
+The post's tag shows where the draft is: 🕐 Chờ duyệt, 🖼️ Chờ ảnh, 📦 Trong kho, ✅ Đã đăng, ⚠️ Lỗi đăng,
+❌ Đã bỏ. Finished posts are archived. A pinned **📊 Tổng quan** post is edited in place with the counts and the
+publish queue. Short acks and hints ("Đã nhận…", "rejected", "…nha") are deleted after
+`notice_ttl_seconds` (120). Run `python3 -m babebasket forum-setup` once: it adds the tags and the guide text
+(the bot needs **Manage Channel** and **Manage Threads** on the forum). Drafts already in the approval channel
+finish there.
+
+### Publish queue
+
+With `[schedule] enabled = true`, a ✅ on the image card does not post at once. The draft gets a slot, the bot
+replies "đã vào kho chuẩn bị đăng, dự kiến đăng lúc HH:MM", and `check` posts it when the slot comes.
+Slots are at least `min_gap_minutes` (10) after the previous slot, plus a random extra up to `max_gap_minutes`,
+inside `window_start`–`window_end` (Berlin time). Posts that do not fit roll over to the next morning, and an
+overdue backlog still goes out one at a time, at least the minimum gap apart. `python3 -m babebasket queue`
+lists what is waiting. Drafts without a slot (and `enabled = false`) post immediately as before.
+
 Drafts move from `pending` to `approved` (caption), `image_pending`, then `ready` (image).
 For thread drafts, the final status is `published` when every enabled platform succeeds or
 `publish_failed` if any platform fails permanently.

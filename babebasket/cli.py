@@ -6,6 +6,8 @@
     python3 -m babebasket post              # send drafted cards to Discord
     python3 -m babebasket check             # read caption + image approvals, make images, publish ready posts
     python3 -m babebasket publish           # publish approved drafts to enabled platforms
+    python3 -m babebasket forum-setup       # status tags + guide text on the review forum (once)
+    python3 -m babebasket queue             # approved posts waiting to be published, with their slots
     python3 -m babebasket daily             # scrape + draft + post
     python3 -m babebasket try dm 3050111    # one product end to end, printed (no Discord)
     python3 -m babebasket try dm 3050111 --image   # ... and render the post image
@@ -25,7 +27,7 @@ import time
 from functools import partial
 from pathlib import Path
 
-from babebasket import config, db, llm, pricing, scene, shortlist, usage
+from babebasket import config, db, llm, pricing, scene, schedule, shortlist, usage
 from babebasket.config import DATA
 from babebasket.stores import dm, rossmann
 
@@ -427,6 +429,129 @@ def cmd_refill(cfg: dict, conn) -> list[int]:
     return new_ids
 
 
+NOTICE_TTL = 120  # seconds a short notice (ack, hint) stays before `check` deletes it; 0 = keep ([discord] notice_ttl_seconds)
+
+
+def forum_id(cfg: dict) -> str:
+    """The review forum ([discord] forum_channel_id): each new draft becomes a post there. Empty = approval channel."""
+    return str(cfg.get("discord", {}).get("forum_channel_id") or "")
+
+
+def card_channel(cfg: dict, payload: dict) -> str:
+    """Where the caption card lives: the draft's own forum post, or the approval channel."""
+    if payload.get("forum") and payload.get("thread_id"):
+        return payload["thread_id"]
+    return cfg["discord"]["channel_id"]
+
+
+def brief(conn, channel: str, message_id: str, text: str) -> str:
+    """A reply that says something once (ack, hint) and is deleted after NOTICE_TTL, so it does not bury the cards."""
+    from babebasket import discord
+
+    sent = discord.reply(channel, message_id, text)
+    if NOTICE_TTL > 0 and sent:
+        delete_at = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=NOTICE_TTL)).isoformat(timespec="seconds")
+        conn.execute("INSERT INTO notices (channel, message_id, delete_at) VALUES (?, ?, ?)",
+                     (str(channel), str(sent), delete_at))
+        conn.commit()
+    return sent
+
+
+def sweep_notices(conn, now: str | None = None) -> int:
+    """Delete short notices whose time is up. A notice that is already gone counts as deleted."""
+    from babebasket import discord
+
+    now = now or db.now()
+    done = 0
+    for row in conn.execute("SELECT rowid, channel, message_id FROM notices WHERE delete_at <= ? LIMIT 20",
+                            (now,)).fetchall():
+        try:
+            discord.delete_message(row["channel"], row["message_id"])
+        except Exception as err:
+            if "404" not in str(err):
+                print(f"! notice {row['message_id']} not deleted: {err}", file=sys.stderr)
+                continue
+        conn.execute("DELETE FROM notices WHERE rowid = ?", (row["rowid"],))
+        done += 1
+    conn.commit()
+    return done
+
+
+def sync_forum(cfg: dict, conn) -> None:
+    """Keep each forum post's tag in step with its draft status (finished posts are archived)."""
+    from babebasket import discord
+
+    forum = forum_id(cfg)
+    if not forum:
+        return
+    rows = conn.execute(
+        "SELECT id, status, payload FROM drafts WHERE json_extract(payload, '$.forum') = 1 "
+        "AND status != coalesce(json_extract(payload, '$.forum_tag'), '') ORDER BY id").fetchall()
+    for row in rows:
+        payload = json.loads(row["payload"])
+        status = row["status"]
+        if status in ("drafted", "posting"):
+            continue
+        try:
+            discord.set_post_tag(payload["thread_id"], discord.forum_tag_id(forum, status),
+                                 final=status in discord.FINAL)
+        except Exception as err:
+            print(f"! forum tag for draft #{row['id']}: {err}", file=sys.stderr)
+            continue
+        payload["forum_tag"] = status
+        db.set_payload(conn, row["id"], payload)
+
+
+def dashboard_text(conn, now: dt.datetime | None = None) -> str:
+    now = now or dt.datetime.now(dt.timezone.utc)
+    count = {s: n for s, n in conn.execute("SELECT status, COUNT(*) FROM drafts GROUP BY status")}
+    since = dt.datetime.combine(now.astimezone(schedule.TZ).date(), dt.time(0), schedule.TZ)
+    published = [r for r in conn.execute("SELECT payload FROM drafts WHERE status = 'published'")
+                 if any((p.get("published_at") or "") >= since.astimezone(dt.timezone.utc).isoformat()
+                        for p in (json.loads(r["payload"]).get("posted") or {}).values())]
+    lines = ["📊 **Tổng quan**",
+             f"🕐 Chờ duyệt caption: **{count.get('pending', 0)}**",
+             f"🖼️ Chờ ảnh / chờ duyệt ảnh: **{count.get('approved', 0) + count.get('image_pending', 0)}**",
+             f"📦 Trong kho: **{count.get('ready', 0)}**"]
+    for row in sorted(db.drafts(conn, "ready"), key=lambda r: json.loads(r["payload"]).get("publish_at") or ""):
+        payload = json.loads(row["payload"])
+        slot = payload.get("publish_at")
+        when = schedule.local_label(dt.datetime.fromisoformat(slot)) if slot else "ngay"
+        name = f"{payload['product'].get('brand', '')} {payload['product'].get('name', '')}".strip()[:50]
+        link = f"<#{payload['thread_id']}>" if payload.get("thread_id") else f"#{row['id']}"
+        lines.append(f"  • {when} · {link} {name}")
+    lines.append(f"✅ Đã đăng hôm nay: **{len(published)}**")
+    if count.get("publish_failed"):
+        lines.append(f"⚠️ Lỗi đăng: **{count['publish_failed']}**")
+    return "\n".join(lines)[:2000]
+
+
+def update_dashboard(cfg: dict, conn) -> None:
+    """One pinned 📊 post in the forum, edited in place only when its text changes."""
+    from babebasket import coupons, discord
+
+    forum = forum_id(cfg)
+    if not forum:
+        return
+    text = dashboard_text(conn)
+    post = coupons._kv(conn, "dashboard_post")
+    if post and coupons._kv(conn, "dashboard_text") == text:
+        return
+    try:
+        if post:
+            discord._call("PATCH", f"/channels/{post}/messages/{post}", {"content": text})
+        else:
+            post = discord.create_post(forum, "📊 Tổng quan", {"content": text, "allowed_mentions": {"parse": []}})
+            coupons._kv(conn, "dashboard_post", post)
+            try:
+                discord._call("PATCH", f"/channels/{post}", {"flags": 2})  # pin it to the top (needs Manage Threads)
+            except Exception as err:
+                print(f"! pin dashboard: {err}", file=sys.stderr)
+        coupons._kv(conn, "dashboard_text", text)
+    except Exception as err:
+        print(f"! dashboard: {err}", file=sys.stderr)
+
+
 def cmd_post(cfg: dict, conn) -> None:
     from babebasket import discord
 
@@ -450,20 +575,36 @@ def cmd_post(cfg: dict, conn) -> None:
             return discord.build_card(row["id"], payload["product"], payload["quote"], payload["draft"],
                                       payload["warnings"], has_image=with_image)
 
+        forum = forum_id(cfg)
+
+        def send(with_image: bool) -> str:
+            if not forum:
+                return discord.post_card(channel, card(with_image), n, image_path=image if with_image else None)
+            product = payload["product"]
+            name = f"#{row['id']} · {product.get('brand', '')} {product.get('name', '')}"
+            return discord.post_forum_card(forum, name, card(with_image), n,
+                                           tags=[discord.forum_tag_id(forum, "pending")],
+                                           image_path=image if with_image else None)
+
         try:
             try:
-                message_id = discord.post_card(channel, card(bool(image)), n, image_path=image)
+                message_id = send(bool(image))
             except Exception as err:
                 if not image:
                     raise
                 print(f"! image upload failed for draft #{row['id']}, sending card without it: {err}", file=sys.stderr)
-                message_id = discord.post_card(channel, card(False), n)
+                message_id = send(False)
         except Exception as err:  # one bad card must not stop the rest of the day's drafts
             print(f"! card for draft #{row['id']} failed: {err}", file=sys.stderr)
             db.set_status(conn, row["id"], "drafted")  # release the claim so the next `post` retries it
             failed.append(row["id"])
             continue
-        db.set_status(conn, row["id"], "pending", discord_message_id=message_id)
+        if forum:  # the post's first message is the caption card; image cards follow inside the same post
+            payload.update(forum=True, thread_id=message_id, forum_tag="pending")
+            db.set_status(conn, row["id"], "pending", discord_message_id=message_id,
+                          payload=json.dumps(payload, ensure_ascii=False))
+        else:
+            db.set_status(conn, row["id"], "pending", discord_message_id=message_id)
         print(f"card for draft #{row['id']} -> message {message_id}")
         time.sleep(1)
     if failed:  # make the run fail (n8n shows it red, run.sh alerts) instead of failing silently
@@ -610,7 +751,7 @@ def read_source_replies(conn, channel: str, owners: set[str], cards: dict, promp
                 continue
             if len(eligible) > 1:
                 handled.add(m["id"])
-                discord.reply(channel, m["id"], "📷 Có vài draft đang chờ ảnh. Bạn bấm Reply vào tin nhắn "
+                brief(conn, channel, m["id"], "📷 Có vài draft đang chờ ảnh. Bạn bấm Reply vào tin nhắn "
                                                 "đang hỏi ảnh của draft muốn gửi nha.")
                 continue
             target = eligible[0]
@@ -636,12 +777,12 @@ def read_source_replies(conn, channel: str, owners: set[str], cards: dict, promp
         try:
             which = replace_source(conn, draft_id, url, text)
         except Exception as err:
-            discord.reply(channel, card, f"⚠️ Không dùng được ảnh này: {str(err)[:150]}. "
+            brief(conn, channel, card, f"⚠️ Không dùng được ảnh này: {str(err)[:150]}. "
                                          "Gửi ảnh JPG/PNG khác hoặc link trực tiếp tới ảnh.")
             print(f"! draft #{draft_id}: source photo not usable: {err}", file=sys.stderr)
         else:
             waiting = {p: c for p, c in waiting.items() if c != card}
-            discord.reply(channel, card, f"📷 Đã thay ảnh gốc{' ' + which if which else ''} cho draft #{draft_id}. "
+            brief(conn, channel, card, f"📷 Đã thay ảnh gốc{' ' + which if which else ''} cho draft #{draft_id}. "
                                          "Bấm ✅ khi sẵn sàng: ảnh AI sẽ dùng ảnh mới.")
             print(f"draft #{draft_id}: source photo replaced")
     coupons._kv(conn, key, after)
@@ -651,12 +792,21 @@ def read_source_replies(conn, channel: str, owners: set[str], cards: dict, promp
 def cmd_check(cfg: dict, conn) -> None:
     from babebasket import discord
 
-    channel = cfg["discord"]["channel_id"]
+    main = cfg["discord"]["channel_id"]
     owners = cfg["discord"].get("owner_user_ids", [])
-    for row in db.drafts(conn, "pending"):
+    waiting = db.drafts(conn, "pending")
+    in_main = [r["discord_message_id"] for r in waiting
+               if r["discord_message_id"] and card_channel(cfg, json.loads(r["payload"])) == main]
+    try:  # one listing call covers every waiting card there; without it each card is a separate (rate-limited) GET
+        discord.prime_messages(main, in_main)
+    except Exception as err:
+        print(f"! caption cards listing: {err}", file=sys.stderr)
+    for row in waiting:
         payload = json.loads(row["payload"])
+        channel = card_channel(cfg, payload)  # a forum post is its own channel (own rate-limit bucket)
         n = len(payload["draft"].get("captions", []))
-        time.sleep(0.5)  # several waiting cards are read one after another: stay under Discord's rate limit
+        if str(row["discord_message_id"]) not in discord._PRIMED:
+            time.sleep(0.5)  # a card the listing missed is read on its own: stay under Discord's rate limit
         try:
             decision = discord.read_decision(channel, row["discord_message_id"], n, owners)
         except Exception as err:  # e.g. a deleted card (404): skip it, keep reading the others
@@ -698,7 +848,7 @@ def cmd_check(cfg: dict, conn) -> None:
         if approved:
             note = " (đã chọn số đầu tiên trong các số đã bấm)" if decision.get("multiple") else ""
             style_note = " (đã chọn kiểu đầu tiên trong các kiểu đã bấm)" if decision.get("multiple_styles") else ""
-            discord.reply(channel, row["discord_message_id"],
+            brief(conn, channel, row["discord_message_id"],
                           f"✅ Đã nhận draft #{row['id']}, caption {decision['caption']}{note}, "
                           f"kiểu {discord.STYLE_LABELS[style]}{style_note}. ⏳ Đang tạo ảnh, "
                           "khoảng 1 phút nữa thẻ ảnh sẽ hiện ngay dưới đây.")
@@ -707,7 +857,7 @@ def cmd_check(cfg: dict, conn) -> None:
             except Exception as err:
                 print(f"! ⏳ on draft #{row['id']}: {err}", file=sys.stderr)
         else:
-            discord.reply(channel, row["discord_message_id"], f"❌ Draft #{row['id']} rejected.")
+            brief(conn, channel, row["discord_message_id"], f"❌ Draft #{row['id']} rejected.")
         print(f"draft #{row['id']}: {decision['status']} (caption {decision['caption']})")
 
 
@@ -1008,12 +1158,12 @@ def receive_picker_photo(conn, draft_id: int, payload: dict, url: str, channel: 
     picker = payload["picker"]
     candidates = picker["candidates"]
     if len(candidates) >= MAX_POST_PHOTOS - 1:
-        discord.reply(channel, picker["photo_prompt"], "Bảng ảnh đã đủ 9 ảnh rồi nha.")
+        brief(conn, channel, picker["photo_prompt"], "Bảng ảnh đã đủ 9 ảnh rồi nha.")
         picker["photo_received"] = True
     else:
         local = save_supporting_photo(draft_id, url)
         if not local:
-            discord.reply(channel, picker["photo_prompt"], "Ảnh này không mở được. Gửi lại ảnh khác nha.")
+            brief(conn, channel, picker["photo_prompt"], "Ảnh này không mở được. Gửi lại ảnh khác nha.")
             return False
         selected = candidate_indexes(candidates, [local])
         if not selected:
@@ -1148,25 +1298,25 @@ def update_photo_set(cfg: dict, conn, row, payload: dict, messages: list[dict], 
             supporting.clear()
         elif action == "remove":
             if target == 1:
-                discord.reply(channel, old_card, "Ảnh 1 là ảnh chính nên không bỏ được nha.")
+                brief(conn, channel, old_card, "Ảnh 1 là ảnh chính nên không bỏ được nha.")
                 continue
             if target not in supporting or target > len(urls) + 1:
-                discord.reply(channel, old_card, f"Bộ ảnh không có ảnh số {target} nha.")
+                brief(conn, channel, old_card, f"Bộ ảnh không có ảnh số {target} nha.")
                 continue
             supporting.pop(target)
         else:
             if action == "gallery" and not 1 <= target <= len(gallery):
-                discord.reply(channel, old_card, f"Shop không có ảnh số {target} nha.")
+                brief(conn, channel, old_card, f"Shop không có ảnh số {target} nha.")
                 continue
             if len(supporting) >= MAX_POST_PHOTOS - 1:
-                discord.reply(channel, old_card, "Bộ ảnh đã đủ 10 ảnh rồi nha.")
+                brief(conn, channel, old_card, "Bộ ảnh đã đủ 10 ảnh rồi nha.")
                 continue
             if action == "gallery":
                 url = scene.small_jpg(gallery[target - 1], 1200)
             else:
                 url = save_supporting_photo(row["id"], target)
             if not url:
-                discord.reply(channel, old_card, "Ảnh này không mở được. Gửi lại ảnh khác nha.")
+                brief(conn, channel, old_card, "Ảnh này không mở được. Gửi lại ảnh khác nha.")
                 continue
             supporting[next_number] = url
             next_number += 1
@@ -1178,7 +1328,7 @@ def update_photo_set(cfg: dict, conn, row, payload: dict, messages: list[dict], 
                 if candidate_indexes(candidates, [url]):
                     continue
                 if len(candidates) >= MAX_POST_PHOTOS - 1:
-                    discord.reply(channel, old_card, "Bảng ảnh đã đủ 9 ảnh rồi nha.")
+                    brief(conn, channel, old_card, "Bảng ảnh đã đủ 9 ảnh rồi nha.")
                     db.set_payload(conn, row["id"], payload)
                     return True
                 owner = url.startswith("file://")
@@ -1193,9 +1343,9 @@ def update_photo_set(cfg: dict, conn, row, payload: dict, messages: list[dict], 
         notes = [f"📎 Đã cập nhật bộ ảnh: {len(supporting) + 1} ảnh.", *image_review_notes(payload)]
         new_card = upload_image_card(cfg, conn, row, updated, payload["image_path"], notes, require_all_photos=True)
         if new_card:
-            discord.reply(channel, old_card, "📎 Thẻ này đã được thay. Bấm ✅ ở thẻ ảnh mới nha.")
+            brief(conn, channel, old_card, "📎 Thẻ này đã được thay. Bấm ✅ ở thẻ ảnh mới nha.")
             return True
-        discord.reply(channel, old_card, "Có ảnh phụ chưa tải được. Bạn thử chọn ảnh lại nha.")
+        brief(conn, channel, old_card, "Có ảnh phụ chưa tải được. Bạn thử chọn ảnh lại nha.")
     db.set_payload(conn, row["id"], payload)  # remember the reply even when it changed nothing
     return True
 
@@ -1286,7 +1436,7 @@ def cmd_check_images(cfg: dict, conn, *, photo_replies: set[str] | None = None) 
             if decision == "reject":
                 db.set_status(conn, row["id"], "rejected", decided_at=db.now())
                 try:
-                    discord.reply(channel, message_id, f"❌ Draft #{row['id']} dropped.")
+                    brief(conn, channel, message_id, f"❌ Draft #{row['id']} dropped.")
                 finally:
                     archive_draft_thread(payload)
             elif feedback and discord.TEXT in taps:  # 🔤 + reply: new words on the same scene, no AI call
@@ -1295,34 +1445,43 @@ def cmd_check_images(cfg: dict, conn, *, photo_replies: set[str] | None = None) 
             elif feedback:  # a written edit wins over ✅: make the image again as asked
                 if ai_tries_left(cfg, conn, row["id"]) > 0:
                     decision = "edit"
-                    discord.reply(channel, message_id, "✏️ Đã nhận ghi chú. ⏳ Đang sửa ảnh, khoảng 1 phút nữa "
+                    brief(conn, channel, message_id, "✏️ Đã nhận ghi chú. ⏳ Đang sửa ảnh, khoảng 1 phút nữa "
                                                        "ảnh mới sẽ hiện ngay dưới đây.")
                     send_image_card(cfg, conn, row, payload, ai=True, feedback=feedback)
                 else:
                     decision = "edit refused"
-                    discord.reply(channel, message_id,
+                    brief(conn, channel, message_id,
                                   "⚠️ No edits left for this post (see [image] in config.toml). Tap ✅ or ❌.")
             elif decision == "accept":
                 if picker and picker_photo_waiting(picker):
                     continue
-                db.set_status(conn, row["id"], "ready", decided_at=db.now())
-                discord.reply(channel, message_id, f"✅ Image for draft #{row['id']} approved. Queued for posting.")
+                if schedule.enabled(cfg):
+                    slot = schedule.next_slot(cfg, conn)
+                    payload["publish_at"] = slot.isoformat(timespec="seconds")
+                    db.set_payload(conn, row["id"], payload)
+                    db.set_status(conn, row["id"], "ready", decided_at=db.now())
+                    brief(conn, channel, message_id,
+                                  f"✅ Ảnh draft #{row['id']} đã duyệt. 📦 Đã vào kho chuẩn bị đăng, "
+                                  f"dự kiến đăng lúc {schedule.local_label(slot)}.")
+                else:
+                    db.set_status(conn, row["id"], "ready", decided_at=db.now())
+                    brief(conn, channel, message_id, f"✅ Image for draft #{row['id']} approved. Queued for posting.")
             elif decision == "edit" and payload.get("edit_hint_for") != message_id:  # ✏️ tapped, no reply yet
                 payload["edit_hint_for"] = message_id
                 db.set_payload(conn, row["id"], payload)
                 hint = ("✏️ Gõ vào thread này điều bạn muốn sửa, ví dụ “sản phẩm to hơn, nền sáng hơn”."
                         if in_thread else
                         '✏️ Reply to the image card with what to change, e.g. "sản phẩm to hơn, nền sáng hơn".')
-                discord.reply(channel, message_id, hint)
+                brief(conn, channel, message_id, hint)
             elif decision == "text" and payload.get("edit_hint_for") != message_id:  # 🔤 tapped, no reply yet
                 payload["edit_hint_for"] = message_id
                 db.set_payload(conn, row["id"], payload)
                 if can_reletter(payload):
                     prompt = "Gõ chữ mới vào thread" if in_thread else "Reply thẻ ảnh bằng chữ mới"
-                    discord.reply(channel, message_id, f"🔤 {prompt}: dòng 1 là tiêu đề, các dòng sau "
+                    brief(conn, channel, message_id, f"🔤 {prompt}: dòng 1 là tiêu đề, các dòng sau "
                                                       "là các ý (tối đa 3). Chỉ 1 dòng thì chỉ đổi tiêu đề.")
                 else:
-                    discord.reply(channel, message_id, discord.TEXT_STYLE_NOTICE)
+                    brief(conn, channel, message_id, discord.TEXT_STYLE_NOTICE)
             else:
                 continue
         except Exception as err:
@@ -1350,6 +1509,17 @@ def cmd_publish(cfg: dict, conn) -> None:
         except BlockingIOError:
             return
         _publish_ready(cfg, conn, enabled)
+
+
+def cmd_queue(conn) -> None:
+    """Report approved posts: waiting for their image, or in the publish queue with their slot."""
+    rows = {s: db.drafts(conn, s) for s in ("approved", "image_pending", "ready")}
+    print(f"caption approved, image not made yet: {len(rows['approved'])}")
+    print(f"image made, waiting for image approval: {len(rows['image_pending'])}")
+    print(f"approved and waiting to be published: {len(rows['ready'])}")
+    for row in sorted(rows["ready"], key=lambda r: json.loads(r["payload"]).get("publish_at") or ""):
+        slot = json.loads(row["payload"]).get("publish_at")
+        print(f"  draft #{row['id']}: " + (schedule.local_label(dt.datetime.fromisoformat(slot)) if slot else "now"))
 
 
 def warn_once_a_day(cfg: dict, conn, key: str, text: str) -> None:
@@ -1385,7 +1555,7 @@ def send_publish_confirmation(cfg: dict, conn, row, payload: dict) -> None:
             summary_sent = True
         if card:
             result = "⚠️ Có nền tảng lỗi" if row["status"] == "publish_failed" else "✅ Đã đăng"
-            discord.reply(cfg["discord"]["channel_id"], card, f"{result} — xem <#{posted_channel}>",
+            discord.reply(card_channel(cfg, payload), card, f"{result} — xem <#{posted_channel}>",
                           nonce=f"r-{card}")
     except (Exception, SystemExit) as err:
         print(f"! publish confirmation for draft #{draft_id}: {err}", file=sys.stderr)
@@ -1429,10 +1599,17 @@ def _publish_ready(cfg: dict, conn, enabled: list[str]) -> None:
             print(f"! instagram token refresh failed: {err}", file=sys.stderr)
             warn_once_a_day(cfg, conn, "instagram_refresh", f"⚠️ Không gia hạn được token Instagram: {str(err)[:300]}")
 
+    scheduled_now = False
     for row in db.drafts(conn, "ready"):
         draft_id = row["id"]
         card = row["discord_message_id"]
         payload = json.loads(row["payload"])
+        if not schedule.due(payload):
+            continue  # waiting in the queue for its random slot
+        if payload.get("publish_at"):
+            if scheduled_now or not schedule.gap_passed(cfg, conn):
+                continue  # overdue posts still go out one at a time, at least min gap apart
+            scheduled_now = True
         channel = discord.draft_channel(cfg, payload)
         progress_card = payload.get("image_message_id") if payload.get("thread_id") else card
         posted = payload.setdefault("posted", {})
@@ -1504,6 +1681,8 @@ def _publish_ready(cfg: dict, conn, enabled: list[str]) -> None:
             if posted_channel and not payload.get("posted_message_id"):
                 payload.setdefault("publish_confirmation", enabled)
         db.set_status(conn, draft_id, status, payload=json.dumps(payload, ensure_ascii=False))
+        if scheduled_now and payload.get("publish_at") and posted:
+            schedule.mark_done(conn)
         if status != "ready":
             if posted_channel and payload.get("publish_confirmation"):
                 send_publish_confirmation(cfg, conn, {**row, "status": status}, payload)
@@ -1572,6 +1751,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("post")
     sub.add_parser("check")
     sub.add_parser("publish")
+    sub.add_parser("queue")
+    sub.add_parser("forum-setup", help="add the status tags and guide text to [discord] forum_channel_id")
     cs = sub.add_parser("costs", help="what OpenRouter calls cost, per stage and draft")
     cs.add_argument("--days", type=int, default=7)
     dl = sub.add_parser("daily")
@@ -1606,6 +1787,7 @@ def main(argv: list[str] | None = None) -> int:
         gemini_web.login()
         return 0
     cfg = config.load()
+    globals()["NOTICE_TTL"] = int(cfg.get("discord", {}).get("notice_ttl_seconds", NOTICE_TTL))
     if args.cmd == "gemini-test":
         from babebasket import scene
 
@@ -1656,8 +1838,23 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as err:
             print(f"! refill: {err}", file=sys.stderr)
         cmd_publish(cfg, conn)
+        for step in (sweep_notices, partial(sync_forum, cfg), partial(update_dashboard, cfg)):
+            try:  # tidy-up only: never fail the run
+                step(conn)
+            except Exception as err:
+                print(f"! {getattr(step, 'func', step).__name__}: {err}", file=sys.stderr)
     elif args.cmd == "publish":
         cmd_publish(cfg, conn)
+    elif args.cmd == "forum-setup":
+        from babebasket import discord
+
+        if not forum_id(cfg):
+            raise SystemExit("Set [discord] forum_channel_id in config.toml first")
+        for name, tag in discord.forum_setup(forum_id(cfg)).items():
+            print(f"tag {name}: {tag}")
+        update_dashboard(cfg, conn)
+    elif args.cmd == "queue":
+        cmd_queue(conn)
     elif args.cmd == "costs":
         print(usage.report(conn, args.days))
     elif args.cmd == "daily":

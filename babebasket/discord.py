@@ -326,13 +326,40 @@ def reactors(channel_id: str, message_id: str, emoji: str) -> list[dict]:
     return _call("GET", f"/channels/{channel_id}/messages/{message_id}/reactions/{_emoji(emoji)}?limit=100") or []
 
 
+_PRIMED: dict[str, dict] = {}
+
+
+def prime_messages(channel_id: str, message_ids: list[str], max_pages: int = 10) -> int:
+    """Read many cards' reaction counts with a few list calls instead of one GET per card.
+
+    Discord rate-limits `GET message` hard (about 5 a second shared by every reader), and `check` used to
+    read each waiting card on its own. The channel listing carries the same reaction counts for 100 messages
+    at once; `owner_taps` then uses the primed copy once and only asks for who reacted when a human did.
+    Cards missing from the listing (deleted, or beyond `max_pages`) are simply read one by one as before.
+    """
+    _PRIMED.clear()
+    ids = sorted({int(m) for m in message_ids if str(m).isdecimal()})
+    if not ids:
+        return 0
+    wanted, after = {str(i) for i in ids}, str(ids[0] - 1)
+    for _ in range(max_pages):
+        page = _call("GET", f"/channels/{channel_id}/messages?after={after}&limit=100") or []
+        for message in page:
+            if message["id"] in wanted:
+                _PRIMED[message["id"]] = message
+        if len(page) < 100 or wanted <= set(_PRIMED):
+            break
+        after = str(max(int(m["id"]) for m in page))
+    return len(_PRIMED)
+
+
 def owner_taps(channel_id: str, message_id: str, emojis: list[str], owners: list[str]) -> set[str]:
     """Which of `emojis` the owner (or any non-bot user if no owners are set) has tapped.
 
     One call reads the reaction counts; user lists are only fetched for emojis that
     someone besides the bot has tapped, including emojis the owner added by hand.
     """
-    message = _call("GET", f"/channels/{channel_id}/messages/{message_id}")
+    message = _PRIMED.pop(str(message_id), None) or _call("GET", f"/channels/{channel_id}/messages/{message_id}")
     tapped = {r["emoji"]["name"] for r in message.get("reactions", [])
               if r.get("count", 0) > int(r.get("me", False))}
     owner_set = {str(o) for o in owners}
@@ -428,6 +455,76 @@ def read_image_feedback(channel_id: str, message_id: str, owners: list[str], aft
 
 
 WAIT = "⏳"
+
+
+# Forum review (2026-12-04): each draft is a forum post; its status shows as a tag instead of reply messages.
+FORUM_TAGS = [("Chờ duyệt", "🕐"), ("Chờ ảnh", "🖼️"), ("Trong kho", "📦"), ("Đã đăng", "✅"), ("Lỗi đăng", "⚠️"),
+              ("Đã bỏ", "❌")]
+STATUS_TAG = {"pending": "Chờ duyệt", "approved": "Chờ ảnh", "image_pending": "Chờ ảnh", "ready": "Trong kho",
+              "published": "Đã đăng", "publish_failed": "Lỗi đăng", "rejected": "Đã bỏ", "expired": "Đã bỏ"}
+FINAL = {"published", "publish_failed", "rejected", "expired"}
+FORUM_TOPIC = (
+    "Mỗi bài là một draft. Card caption: bấm số để chọn caption, một emoji kiểu ảnh "
+    "(🏪 cửa hàng · 🎨 flat lay · 🤲 cầm tay · 🫧 kết cấu), 📷 để đổi ảnh sản phẩm, rồi ✅ duyệt hoặc ❌ bỏ.\n"
+    "Thẻ ảnh trong bài: ✅ đưa vào kho đăng · ❌ bỏ · gõ vào bài để sửa ảnh AI · 🔤 + gõ chữ = chỉ đổi chữ · "
+    "gửi ảnh vào bài = thêm ảnh.\n"
+    "Lọc theo tag để xem bài đang ở bước nào. Bài trong kho được đăng vào giờ ngẫu nhiên trong ngày, cách nhau "
+    "ít nhất 10 phút. Bài 📊 Tổng quan được ghim ở đầu."
+)
+_TAG_IDS: dict[str, dict[str, str]] = {}
+
+
+def forum_setup(forum_id: str) -> dict[str, str]:
+    """Add any missing status tags and the guide text to the forum (needs Manage Channels). Returns name -> tag id."""
+    channel = _call("GET", f"/channels/{forum_id}")
+    tags = channel.get("available_tags") or []
+    have = {t["name"] for t in tags}
+    missing = [{"name": n, "emoji_name": e} for n, e in FORUM_TAGS if n not in have]
+    if missing or channel.get("topic") != FORUM_TOPIC:
+        keep = [{k: t[k] for k in ("id", "name", "emoji_name", "emoji_id", "moderated") if t.get(k) is not None}
+                for t in tags]
+        channel = _call("PATCH", f"/channels/{forum_id}", {"available_tags": keep + missing, "topic": FORUM_TOPIC})
+    _TAG_IDS[forum_id] = {t["name"]: t["id"] for t in channel.get("available_tags") or []}
+    return _TAG_IDS[forum_id]
+
+
+def forum_tag_id(forum_id: str, status: str) -> str | None:
+    if forum_id not in _TAG_IDS:
+        channel = _call("GET", f"/channels/{forum_id}")
+        _TAG_IDS[forum_id] = {t["name"]: t["id"] for t in channel.get("available_tags") or []}
+    return _TAG_IDS[forum_id].get(STATUS_TAG.get(status, ""))
+
+
+def create_post(forum_id: str, name: str, card: dict, *, tags: list[str] | None = None,
+                image_path: str | None = None) -> str:
+    """A new forum post whose first message is `card`. The post id is also the id of that first message."""
+    body = {"name": name[:100], "message": card, "applied_tags": [t for t in tags or [] if t]}
+    path = f"/channels/{forum_id}/threads"
+    if image_path:
+        files = [("files[0]", "post.jpg", Path(image_path).read_bytes(), "image/jpeg")]
+        return _upload(path, body, files)["id"]
+    return _call("POST", path, body)["id"]
+
+
+def post_forum_card(forum_id: str, name: str, card: dict, n_captions: int, *, tags: list[str] | None = None,
+                    image_path: str | None = None) -> str:
+    thread_id = create_post(forum_id, name, card, tags=tags, image_path=image_path)
+    _react(thread_id, thread_id, NUMBERS[:n_captions] + [APPROVE, REJECT, *STYLE_EMOJI, PHOTO])
+    return thread_id
+
+
+def set_post_tag(thread_id: str, tag_id: str | None, *, final: bool = False) -> None:
+    """Show the draft's status on its post. Finished posts are archived (an archived post must be reopened first)."""
+    tags = [tag_id] if tag_id else []
+    if final:
+        _call("PATCH", f"/channels/{thread_id}", {"archived": False, "applied_tags": tags})
+        _call("PATCH", f"/channels/{thread_id}", {"archived": True})
+    else:
+        _call("PATCH", f"/channels/{thread_id}", {"applied_tags": tags})
+
+
+def delete_message(channel_id: str, message_id: str) -> None:
+    _call("DELETE", f"/channels/{channel_id}/messages/{message_id}")
 
 
 def unreact(channel_id: str, message_id: str, emoji: str) -> None:

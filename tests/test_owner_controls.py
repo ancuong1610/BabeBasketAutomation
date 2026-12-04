@@ -180,6 +180,7 @@ class PhotoPromptTest(unittest.TestCase):
         self.draft = pending_draft(self.conn, pair=True)
         self.enterContext(mock.patch.object(cli.time, "sleep"))
         self.taps = self.enterContext(mock.patch.object(discord, "owner_taps", return_value={discord.PHOTO}))
+        self.enterContext(mock.patch.object(discord, "prime_messages", return_value=0))  # listing covered in test_schedule
         self.api = self.enterContext(mock.patch.object(discord, "_call", return_value={"id": "110"}))
         self.clock = self.enterContext(mock.patch.object(db, "now", return_value="2026-11-22T08:00:00+00:00"))
 

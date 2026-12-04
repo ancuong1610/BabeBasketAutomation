@@ -5,14 +5,15 @@ Product selection, pricing, coupons, settings and data sources. Back to the [REA
 ## What gets picked
 
 Customers are Vietnamese girls and young women, from high school to about 35: students and
-young workers buying self-care consumables. Each day 11 drafts, by group (`[groups]` in `config.toml`):
+young workers buying self-care consumables. Each day 10 drafts, by group (`[groups]` in `config.toml`):
 
 | Group | Per day | What | Minimum |
 |---|---|---|---|
 | hair | 5 | shampoo, conditioner, masks, leave-in, oils, styling | 4.0★, 10 reviews |
 | body | 3 | body lotion/cream/oil, deo roll-on/stick, hand & foot care, shower gel, scrub, bath salt, intimate wash | 4.0★, 10 reviews |
 | extra | 2 | sun care, skincare, beauty supplements (skin/hair/nails/figure), gift sets, men's products | 4.5★, 100 reviews |
-| makeup | 1 | coloured lip make-up: lipstick, lip gloss, lip oil/tint, lip liner | 4.0★, 10 reviews |
+
+Make-up was dropped on 2026-12-04: lip products are not scraped or picked.
 
 If a group has nothing good enough that day, the best of the others fills the gap.
 

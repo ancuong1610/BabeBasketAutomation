@@ -22,11 +22,8 @@ min_reviews = 100
 dm = ["Sonnenpflege", "Gesichtspflege", "Hautbild", "Wohlbefinden & Stärkung", "Abnehmprodukte",
       "Geschenksets", "Pflegeprodukte für Männer"]
 
-[groups.makeup]
-# Coloured lip make-up (owner, 2026-11-22: +1 a day, same bar as hair/body). Posts carry the
-# AI image plus the store's swatch / shade photos as a carousel.
-per_day = 1
-dm = ["Lippen Make-up"]
+# Make-up was dropped on 2026-12-04 (owner): no [groups.makeup], so lip make-up is neither scraped nor picked.
+# To bring it back: [groups.makeup] with per_day = 1 and dm = ["Lippen Make-up"], and per_day = 11 below.
 
 [rossmann]
 # Category page URLs on rossmann.de (no query string). Fill in after running the probe:
@@ -43,7 +40,7 @@ offer_pages = [
 
 
 [shortlist]
-per_day = 11             # posts drafted per day (the [groups] quotas add up to this)
+per_day = 10             # posts drafted per day (the [groups] quotas add up to this)
 refill_max_per_day = 10  # every ❌ today gets a replacement draft (same group first), at most this many a day
 min_rating = 4.0         # hair and body: 3.9★ and below is never sold; [groups.extra] is stricter
 min_reviews = 10         # few reviews rank lower anyway (score weighs the number of reviews)
@@ -88,6 +85,9 @@ max_tokens = 24576
 channel_id = "1572004160923115541"          # the approval channel (right-click channel -> Copy Channel ID)
 posted_channel_id = "1574691879352795156"   # #posted, one summary per finished draft
 owner_user_ids = []      # empty = every member of the server can approve (any non-bot user); or list user IDs to limit it
+# Review forum (one post per draft, status shown as a tag). Empty = cards go to channel_id as before.
+forum_channel_id = "1578214038213632021"
+notice_ttl_seconds = 120 # short acks/hints ("Đã nhận…", "rejected", "…nha") are deleted after this; 0 = keep
 expire_after_days = 3    # waiting caption/image cards older than this are closed ('expired') and no longer polled; 0 = off
 
 [threads]
@@ -168,3 +168,13 @@ max_photos = 2
 name = "default"
 kinds = []
 max_photos = 1
+
+[schedule]
+# Approved posts wait in a queue and go out at random times (looks less like a bot).
+# Each approved image gets a slot at least min_gap_minutes after the previous slot, plus a random extra up to
+# max_gap_minutes, inside the window (Berlin time). Posts that do not fit roll over to the next morning.
+enabled = true
+window_start = "09:00"
+window_end = "21:00"
+min_gap_minutes = 10
+max_gap_minutes = 45

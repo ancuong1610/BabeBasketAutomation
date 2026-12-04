@@ -38,6 +38,10 @@ CREATE TABLE IF NOT EXISTS image_calls (
     draft_id INTEGER,
     ok INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS notices (
+    -- short-lived bot messages (acks, hints) that `check` deletes once delete_at has passed
+    channel TEXT NOT NULL, message_id TEXT NOT NULL, delete_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS ai_calls (
     at TEXT NOT NULL, draft_id INTEGER, stage TEXT NOT NULL, model TEXT, generation_id TEXT,
     prompt_tokens INTEGER, completion_tokens INTEGER, reasoning_tokens INTEGER, cost_usd REAL,
