@@ -88,6 +88,9 @@ owner_user_ids = []      # empty = every member of the server can approve (any n
 # Review forum (one post per draft, status shown as a tag). Empty = cards go to channel_id as before.
 forum_channel_id = "1578214038213632021"
 notice_ttl_seconds = 120 # short acks/hints ("Đã nhận…", "rejected", "…nha") are deleted after this; 0 = keep
+# Review cards with buttons instead of reactions (forum only). Needs the always-on bot:
+# scripts/install_bot_agent.sh (LaunchAgent com.babebasket.bot). false = reactions, no bot needed.
+buttons = true
 expire_after_days = 3    # waiting caption/image cards older than this are closed ('expired') and no longer polled; 0 = off
 
 [threads]

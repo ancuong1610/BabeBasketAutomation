@@ -128,6 +128,7 @@ Requirements:
 | `scrape`, `shortlist`, `draft`, `post` | the steps of `daily`, one at a time |
 | `publish` | post the drafts whose caption and image are both approved and whose random slot has come |
 | `forum-setup` | add the status tags and guide text to the review forum (once) |
+| `bot` | the button bot (normally run by its LaunchAgent) |
 | `queue` | count approved posts waiting to be published, with their slots |
 | `costs [--days 30]` | what the AI calls cost, per stage and draft |
 | `notify "…"` | send a message to the approval channel |
@@ -140,6 +141,7 @@ Requirements:
 |---|---|---|
 | `daily`: scrape, pick, draft, send cards | 07:00 Europe/Berlin | n8n in Docker, over a restricted SSH key |
 | `check`: read approvals and coupons, make images, publish | every minute | LaunchAgent `com.babebasket.check` in the logged-in session |
+| `bot`: answer taps on the review-card buttons | always on | LaunchAgent `com.babebasket.bot` (`scripts/install_bot_agent.sh`) |
 
 `check` must run in the logged-in session because Gemini in Chrome refuses to start over SSH.
 

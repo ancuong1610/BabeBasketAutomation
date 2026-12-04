@@ -568,7 +568,7 @@ class ReliabilityTest(unittest.TestCase):
             db.set_status(self.conn, draft_id, "pending", discord_message_id=f"M{pid}")
             ids.append(draft_id)
 
-        def read(channel, message_id, n, owners):
+        def read(channel, message_id, n, owners, *_):
             if message_id == "M1":
                 raise RuntimeError("HTTP 404 Unknown Message")   # e.g. the card was deleted
             return {"status": "approved", "caption": 1}

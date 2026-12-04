@@ -75,7 +75,7 @@ def mark_old_image_card(channel_id: str, message_id: str, version: int) -> None:
     path = f"/channels/{channel_id}/messages/{message_id}"
     old_card = _call("GET", path)
     content = f"(cũ — xem v{version})\n{old_card.get('content', '')}"
-    _call("PATCH", path, {"content": content[:2000], "allowed_mentions": {"parse": []}})
+    _call("PATCH", path, {"content": content[:2000], "allowed_mentions": {"parse": []}, "components": []})
 
 
 def rating_text(product: dict) -> str:
@@ -108,7 +108,7 @@ def price_note(product: dict, quote: dict) -> str:
 
 
 def build_card(draft_id: int, product: dict, quote: dict, draft: dict, warnings: list[str],
-               has_image: bool = False) -> dict:
+               has_image: bool = False, buttons: bool = False) -> dict:
     labels = image_labels(draft)
     label_text = (f"**{labels['title']}**\n" if labels["title"] else "") + "\n".join(f"▫️ {b}" for b in labels["points"])
     if labels["subtitle"]:
@@ -173,11 +173,16 @@ def build_card(draft_id: int, product: dict, quote: dict, draft: dict, warnings:
         }
         embeds.append({k: v for k, v in twin.items() if v})
         embeds += gallery_embeds(pair)
-    card = {
-        "content": f"**Draft #{draft_id}** · {badge} · tap a number for the caption, then ✅ to approve or ❌ to reject · "
+    if buttons:
+        content = (f"**Draft #{draft_id}** · {badge} · chọn caption và kiểu ảnh ở nút bên dưới, rồi bấm ✅ Duyệt. "
+                   "Không chọn = caption 1, ảnh 🏪 cửa hàng (có chữ); 3 kiểu kia không có chữ.")
+    else:
+        content = (f"**Draft #{draft_id}** · {badge} · tap a number for the caption, then ✅ to approve or ❌ to reject · "
                    "📷 đổi ảnh sản phẩm gốc: bấm 📷 · bot phản hồi trong khoảng 1 phút"
                    "\n· Kiểu ảnh: 🏪 trong cửa hàng (mặc định, có chữ) · 🎨 flat lay · 🤲 cận tay · 🫧 kết cấu "
-                   "(3 kiểu sau: ảnh không chữ)",
+                   "(3 kiểu sau: ảnh không chữ)")
+    card = {
+        "content": content,
         "embeds": embeds,
         "allowed_mentions": {"parse": []},
     }
@@ -224,10 +229,13 @@ def post_card(channel_id: str, card: dict, n_captions: int, image_path: str | No
 def build_image_card(draft_id: int, product: dict, source: str, edits_left: int, note: str = "",
                      reply_to: str | None = None, supporting: list[str] | None = None, has_text: bool = True,
                      attached: int = 0, picker: bool = False, *, in_thread: bool = False,
-                     version: int = 1, max_versions: int | None = None, last_feedback: str = "") -> dict:
+                     version: int = 1, max_versions: int | None = None, last_feedback: str = "",
+                     buttons: bool = False) -> dict:
     """`attached` = how many supporting photos are uploaded with the card (support-1.jpg …): those are shown and
     later posted from the card itself, so what the owner approves is exactly what gets posted."""
-    if in_thread:
+    if buttons:
+        actions = "Bấm nút bên dưới · gửi ảnh vào bài = thêm ảnh · gõ vào bài cũng là sửa ảnh"
+    elif in_thread:
         edit = (f"✍️ gõ vào thread này để sửa ảnh AI (còn {edits_left} lần)" if edits_left else
                 "✍️ hết lượt sửa ảnh AI")
         actions = f"✅ đăng · ❌ bỏ · {edit}"
@@ -288,7 +296,9 @@ def build_image_card(draft_id: int, product: dict, source: str, edits_left: int,
 
 
 def post_image_card(channel_id: str, card: dict, image_path: str, edits_left: int, extra: list[bytes] | None = None,
-                    *, in_thread: bool = False) -> str:
+                    *, in_thread: bool = False, components: list[dict] | None = None) -> str:
+    if components:
+        return _send(channel_id, {**card, "components": components}, image_path, extra)["id"]
     message = _send(channel_id, card, image_path, extra)
     # Owner 2026-11-24: no ✏️ in a draft thread; typing in the thread is the edit.
     pencil = [EDIT] if edits_left > 0 and not in_thread else []
@@ -327,6 +337,7 @@ def reactors(channel_id: str, message_id: str, emoji: str) -> list[dict]:
 
 
 _PRIMED: dict[str, dict] = {}
+BUTTON_TAPS: dict[str, set[str]] = {}  # message id -> taps on cards with buttons (loaded by `check` from the db)
 
 
 def prime_messages(channel_id: str, message_ids: list[str], max_pages: int = 10) -> int:
@@ -359,6 +370,8 @@ def owner_taps(channel_id: str, message_id: str, emojis: list[str], owners: list
     One call reads the reaction counts; user lists are only fetched for emojis that
     someone besides the bot has tapped, including emojis the owner added by hand.
     """
+    if str(message_id) in BUTTON_TAPS:  # a card with buttons: the bot already recorded the taps, no API call
+        return BUTTON_TAPS[str(message_id)] & set(emojis)
     message = _PRIMED.pop(str(message_id), None) or _call("GET", f"/channels/{channel_id}/messages/{message_id}")
     tapped = {r["emoji"]["name"] for r in message.get("reactions", [])
               if r.get("count", 0) > int(r.get("me", False))}
@@ -374,13 +387,24 @@ def owner_taps(channel_id: str, message_id: str, emojis: list[str], owners: list
     return found
 
 
-def read_decision(channel_id: str, message_id: str, n_captions: int, owners: list[str]) -> dict | None:
-    """Read approval, caption, style and photo change taps on a caption card."""
+def read_decision(channel_id: str, message_id: str, n_captions: int, owners: list[str],
+                  style_message_id: str | None = None) -> dict | None:
+    """Read approval, caption, style and photo change taps on a caption card.
+
+    Forum cards carry the style emojis on a second message (`style_message_id`): a forum post's first message
+    shows only 7 reactions and folds the rest behind "+N". That message is read only once ✅/❌ is tapped.
+    """
+    styles_here = [] if style_message_id else [*STYLE_EMOJI]
     taps = owner_taps(channel_id, message_id,
-                      NUMBERS[:n_captions] + [APPROVE, REJECT, *STYLE_EMOJI, PHOTO, LEGACY_PHOTO], owners)
+                      NUMBERS[:n_captions] + [APPROVE, REJECT, *styles_here, PHOTO, LEGACY_PHOTO], owners)
     photo = bool(taps & {PHOTO, LEGACY_PHOTO})
     if REJECT not in taps and APPROVE not in taps:
         return {"status": "pending", "photo": True} if photo else None
+    if style_message_id:
+        try:
+            taps |= owner_taps(channel_id, style_message_id, [*STYLE_EMOJI], owners)
+        except Exception:  # a deleted picker only loses the style choice; the default style is used
+            pass
     styles = [style for emoji, style in STYLE_EMOJI.items() if emoji in taps]
     style = {"style": styles[0] if styles else None, "multiple_styles": len(styles) > 1, "photo": photo}
     if REJECT in taps:
@@ -463,14 +487,17 @@ FORUM_TAGS = [("Chờ duyệt", "🕐"), ("Chờ ảnh", "🖼️"), ("Trong kho
 STATUS_TAG = {"pending": "Chờ duyệt", "approved": "Chờ ảnh", "image_pending": "Chờ ảnh", "ready": "Trong kho",
               "published": "Đã đăng", "publish_failed": "Lỗi đăng", "rejected": "Đã bỏ", "expired": "Đã bỏ"}
 FINAL = {"published", "publish_failed", "rejected", "expired"}
+ARCHIVED = FINAL | {"ready"}  # nothing left for the reviewer to tap
 FORUM_TOPIC = (
-    "Mỗi bài là một draft. Card caption: bấm số để chọn caption, một emoji kiểu ảnh "
-    "(🏪 cửa hàng · 🎨 flat lay · 🤲 cầm tay · 🫧 kết cấu), 📷 để đổi ảnh sản phẩm, rồi ✅ duyệt hoặc ❌ bỏ.\n"
+    "Mỗi bài là một draft. Card caption: bấm số để chọn caption, 📷 để đổi ảnh sản phẩm, rồi ✅ duyệt hoặc ❌ bỏ. "
+    "Kiểu ảnh (🏪 cửa hàng · 🎨 flat lay · 🤲 cầm tay · 🫧 kết cấu) nằm ở tin nhắn ngay dưới card, chọn trước ✅.\n"
     "Thẻ ảnh trong bài: ✅ đưa vào kho đăng · ❌ bỏ · gõ vào bài để sửa ảnh AI · 🔤 + gõ chữ = chỉ đổi chữ · "
     "gửi ảnh vào bài = thêm ảnh.\n"
-    "Lọc theo tag để xem bài đang ở bước nào. Bài trong kho được đăng vào giờ ngẫu nhiên trong ngày, cách nhau "
+    "Bài đang mở là bài còn việc cần làm; bài đã vào kho hoặc đã xong tự chuyển xuống Older posts. Bài trong kho được đăng vào giờ ngẫu nhiên trong ngày, cách nhau "
     "ít nhất 10 phút. Bài 📊 Tổng quan được ghim ở đầu."
 )
+# Phone-first list: newest post first (a timeline, not bumped by bot replies), shown as a grid of product photos.
+FORUM_LAYOUT = {"default_sort_order": 1, "default_forum_layout": 2}
 _TAG_IDS: dict[str, dict[str, str]] = {}
 
 
@@ -480,10 +507,12 @@ def forum_setup(forum_id: str) -> dict[str, str]:
     tags = channel.get("available_tags") or []
     have = {t["name"] for t in tags}
     missing = [{"name": n, "emoji_name": e} for n, e in FORUM_TAGS if n not in have]
-    if missing or channel.get("topic") != FORUM_TOPIC:
+    layout = {key: value for key, value in FORUM_LAYOUT.items() if channel.get(key) != value}
+    if missing or layout or channel.get("topic") != FORUM_TOPIC:
         keep = [{k: t[k] for k in ("id", "name", "emoji_name", "emoji_id", "moderated") if t.get(k) is not None}
                 for t in tags]
-        channel = _call("PATCH", f"/channels/{forum_id}", {"available_tags": keep + missing, "topic": FORUM_TOPIC})
+        channel = _call("PATCH", f"/channels/{forum_id}",
+                        {"available_tags": keep + missing, "topic": FORUM_TOPIC, **FORUM_LAYOUT})
     _TAG_IDS[forum_id] = {t["name"]: t["id"] for t in channel.get("available_tags") or []}
     return _TAG_IDS[forum_id]
 
@@ -507,10 +536,27 @@ def create_post(forum_id: str, name: str, card: dict, *, tags: list[str] | None 
 
 
 def post_forum_card(forum_id: str, name: str, card: dict, n_captions: int, *, tags: list[str] | None = None,
-                    image_path: str | None = None) -> str:
+                    image_path: str | None = None, components: list[dict] | None = None) -> str:
+    """The caption card as a forum post, with buttons (`components`) or reactions.
+
+    Only 7 reactions fit on a post's first message before Discord folds the rest behind "+N", so the reaction
+    card keeps the captions, ✅, ❌ and 📷; the style emojis go on `post_style_picker`.
+    """
+    if components:
+        return create_post(forum_id, name, {**card, "components": components}, tags=tags, image_path=image_path)
     thread_id = create_post(forum_id, name, card, tags=tags, image_path=image_path)
-    _react(thread_id, thread_id, NUMBERS[:n_captions] + [APPROVE, REJECT, *STYLE_EMOJI, PHOTO])
+    _react(thread_id, thread_id, NUMBERS[:n_captions] + [APPROVE, REJECT, PHOTO])
     return thread_id
+
+
+STYLE_PICKER = "🎨 **Kiểu ảnh** (tuỳ chọn, bấm trước ✅): " + " · ".join(STYLE_LABELS.values())
+
+
+def post_style_picker(thread_id: str) -> str:
+    """The style emojis on their own message right under the caption card (all of them stay visible there)."""
+    message_id = _send(thread_id, {"content": STYLE_PICKER, "allowed_mentions": {"parse": []}})["id"]
+    _react(thread_id, message_id, [*STYLE_EMOJI])
+    return message_id
 
 
 def set_post_tag(thread_id: str, tag_id: str | None, *, final: bool = False) -> None:

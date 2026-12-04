@@ -27,7 +27,7 @@ import time
 from functools import partial
 from pathlib import Path
 
-from babebasket import config, db, llm, pricing, scene, schedule, shortlist, usage
+from babebasket import buttons, config, db, llm, pricing, scene, schedule, shortlist, usage
 from babebasket.config import DATA
 from babebasket.stores import dm, rossmann
 
@@ -437,6 +437,13 @@ def forum_id(cfg: dict) -> str:
     return str(cfg.get("discord", {}).get("forum_channel_id") or "")
 
 
+def use_buttons(cfg: dict, payload: dict | None = None) -> bool:
+    """Button cards need the forum and the button bot (`bot`, LaunchAgent com.babebasket.bot)."""
+    if not (cfg["discord"].get("buttons") and forum_id(cfg)):
+        return False
+    return payload is None or bool(payload.get("forum"))
+
+
 def card_channel(cfg: dict, payload: dict) -> str:
     """Where the caption card lives: the draft's own forum post, or the approval channel."""
     if payload.get("forum") and payload.get("thread_id"):
@@ -468,7 +475,8 @@ def sweep_notices(conn, now: str | None = None) -> int:
         try:
             discord.delete_message(row["channel"], row["message_id"])
         except Exception as err:
-            if "404" not in str(err):
+            # 404: already gone. 50083: its thread was archived, the notice can no longer be deleted: give up
+            if "404" not in str(err) and "50083" not in str(err):
                 print(f"! notice {row['message_id']} not deleted: {err}", file=sys.stderr)
                 continue
         conn.execute("DELETE FROM notices WHERE rowid = ?", (row["rowid"],))
@@ -478,7 +486,12 @@ def sweep_notices(conn, now: str | None = None) -> int:
 
 
 def sync_forum(cfg: dict, conn) -> None:
-    """Keep each forum post's tag in step with its draft status (finished posts are archived)."""
+    """Keep each forum post's tag in step with its draft status.
+
+    Posts the reviewer has nothing left to do on (in the queue, or finished) are archived, so the open list is
+    only what still needs a tap. A later bot message (publish confirmation) reopens a post; the next status
+    change archives it again.
+    """
     from babebasket import discord
 
     forum = forum_id(cfg)
@@ -492,9 +505,12 @@ def sync_forum(cfg: dict, conn) -> None:
         status = row["status"]
         if status in ("drafted", "posting"):
             continue
+        archive = status in discord.ARCHIVED
+        if archive and conn.execute("SELECT 1 FROM notices WHERE channel = ? LIMIT 1",
+                                    (payload["thread_id"],)).fetchone():
+            continue  # an archived post's notices can no longer be deleted: archive once they are swept
         try:
-            discord.set_post_tag(payload["thread_id"], discord.forum_tag_id(forum, status),
-                                 final=status in discord.FINAL)
+            discord.set_post_tag(payload["thread_id"], discord.forum_tag_id(forum, status), final=archive)
         except Exception as err:
             print(f"! forum tag for draft #{row['id']}: {err}", file=sys.stderr)
             continue
@@ -552,13 +568,29 @@ def update_dashboard(cfg: dict, conn) -> None:
         print(f"! dashboard: {err}", file=sys.stderr)
 
 
+def announce_new_posts(channel: str, forum: str, posts: list[tuple[int, dict, str]]) -> None:
+    """With the forum on, the approval channel is the notification feed: one line per batch of new posts.
+
+    Turn on phone notifications for that channel only; the forum itself can stay muted.
+    """
+    from babebasket import discord
+
+    lines = [f"🕐 **{len(posts)} bài mới chờ duyệt** trong <#{forum}>:"]
+    lines += [f"• <#{thread}> {product.get('brand', '')} {product.get('name', '')}".rstrip()[:120]
+              for _, product, thread in posts]
+    try:
+        discord._send(channel, {"content": "\n".join(lines)[:2000], "allowed_mentions": {"parse": []}})
+    except Exception as err:
+        print(f"! new posts notice: {err}", file=sys.stderr)
+
+
 def cmd_post(cfg: dict, conn) -> None:
     from babebasket import discord
 
     channel = cfg["discord"]["channel_id"]
     if not channel:
         raise SystemExit("Set discord.channel_id in config.toml or DISCORD_CHANNEL_ID in .env")
-    failed = []
+    failed, new_posts = [], []
     for row in db.drafts(conn, "drafted"):
         # Claim the draft first: `daily` and `check` (refill) can post at the same time, and only the run whose
         # UPDATE changes the row sends its card (2026-11-23: unclaimed drafts got two cards each).
@@ -571,11 +603,12 @@ def cmd_post(cfg: dict, conn) -> None:
         image = payload.get("image_path")
         image = image if image and Path(image).exists() else None
 
+        forum = forum_id(cfg)
+        with_buttons = use_buttons(cfg)
+
         def card(with_image: bool) -> dict:
             return discord.build_card(row["id"], payload["product"], payload["quote"], payload["draft"],
-                                      payload["warnings"], has_image=with_image)
-
-        forum = forum_id(cfg)
+                                      payload["warnings"], has_image=with_image, buttons=with_buttons)
 
         def send(with_image: bool) -> str:
             if not forum:
@@ -584,7 +617,9 @@ def cmd_post(cfg: dict, conn) -> None:
             name = f"#{row['id']} · {product.get('brand', '')} {product.get('name', '')}"
             return discord.post_forum_card(forum, name, card(with_image), n,
                                            tags=[discord.forum_tag_id(forum, "pending")],
-                                           image_path=image if with_image else None)
+                                           image_path=image if with_image else None,
+                                           components=buttons.caption_components(row["id"], n)
+                                           if with_buttons else None)
 
         try:
             try:
@@ -601,12 +636,22 @@ def cmd_post(cfg: dict, conn) -> None:
             continue
         if forum:  # the post's first message is the caption card; image cards follow inside the same post
             payload.update(forum=True, thread_id=message_id, forum_tag="pending")
+            if with_buttons:
+                buttons.register(conn, message_id, row["id"], buttons.CAPTION, n=n)
+            else:
+                try:
+                    payload["style_message_id"] = discord.post_style_picker(message_id)
+                except Exception as err:  # without it the draft just gets the default style
+                    print(f"! style picker for draft #{row['id']}: {err}", file=sys.stderr)
             db.set_status(conn, row["id"], "pending", discord_message_id=message_id,
                           payload=json.dumps(payload, ensure_ascii=False))
+            new_posts.append((row["id"], payload["product"], message_id))
         else:
             db.set_status(conn, row["id"], "pending", discord_message_id=message_id)
         print(f"card for draft #{row['id']} -> message {message_id}")
         time.sleep(1)
+    if new_posts:
+        announce_new_posts(channel, forum_id(cfg), new_posts)
     if failed:  # make the run fail (n8n shows it red, run.sh alerts) instead of failing silently
         raise RuntimeError(f"{len(failed)} card(s) not sent (drafts {', '.join(f'#{i}' for i in failed)}); "
                            "they stay drafted: fix the cause (e.g. DISCORD_BOT_TOKEN in .env), then run: post")
@@ -794,6 +839,7 @@ def cmd_check(cfg: dict, conn) -> None:
 
     main = cfg["discord"]["channel_id"]
     owners = cfg["discord"].get("owner_user_ids", [])
+    discord.BUTTON_TAPS = buttons.emoji_taps(conn)  # button cards: taps recorded by the bot, no reaction reads
     waiting = db.drafts(conn, "pending")
     in_main = [r["discord_message_id"] for r in waiting
                if r["discord_message_id"] and card_channel(cfg, json.loads(r["payload"])) == main]
@@ -808,7 +854,8 @@ def cmd_check(cfg: dict, conn) -> None:
         if str(row["discord_message_id"]) not in discord._PRIMED:
             time.sleep(0.5)  # a card the listing missed is read on its own: stay under Discord's rate limit
         try:
-            decision = discord.read_decision(channel, row["discord_message_id"], n, owners)
+            decision = discord.read_decision(channel, row["discord_message_id"], n, owners,
+                                             payload.get("style_message_id"))
         except Exception as err:  # e.g. a deleted card (404): skip it, keep reading the others
             print(f"! caption card of draft #{row['id']}: {err}", file=sys.stderr)
             continue
@@ -993,10 +1040,16 @@ def upload_image_card(cfg: dict, conn, row, payload: dict, path: str, notes: lis
     card = discord.build_image_card(row["id"], payload["product"], payload["image_source"], edits_left,
                                     "\n".join(notes), reply_to=reply_to, supporting=supporting,
                                     has_text=can_reletter(payload), attached=len(extra), picker=bool(candidates),
-                                    **image_card_version(cfg, payload))
+                                    buttons=use_buttons(cfg, payload), **image_card_version(cfg, payload))
     channel = discord.draft_channel(cfg, payload)
     thread = {"in_thread": True} if payload.get("thread_id") else {}  # legacy call stays as it was
+    if use_buttons(cfg, payload):
+        thread["components"] = buttons.image_components(row["id"], edits_left=edits_left,
+                                                        has_text=can_reletter(payload))
     message_id = discord.post_image_card(channel, card, path, edits_left, extra, **thread)
+    if use_buttons(cfg, payload):
+        buttons.register(conn, message_id, row["id"], buttons.IMAGE, edits_left=edits_left,
+                         has_text=can_reletter(payload))
     payload.update(image_message_id=message_id, supporting=supporting, supporting_attached=len(extra))
     if candidates:
         selected = candidate_indexes(candidates, supporting)
@@ -1033,7 +1086,7 @@ def send_image_card(cfg: dict, conn, row, payload: dict, ai: bool, note: str = "
         notes.append("AI image limit reached (see [image] in config.toml), so this is the plain background.")
     if not payload["product"].get("image_url"):  # no product photo at all: text-only post
         db.set_status(conn, draft_id, "ready")
-        discord.reply(main, row["discord_message_id"],
+        discord.reply(card_channel(cfg, payload), row["discord_message_id"],
                       f"ℹ️ Draft #{draft_id} has no product photo, so it will be posted as text only.")
         return
     if "photo_rule" not in payload and not text:
@@ -1102,7 +1155,7 @@ def send_image_card(cfg: dict, conn, row, payload: dict, ai: bool, note: str = "
         except Exception as err:  # keep the posted image card and retry the picker next check
             print(f"! photo picker for draft #{draft_id}: {err}", file=sys.stderr)
     try:  # the image card is there: the caption card no longer waits
-        discord.unreact(main, row["discord_message_id"], discord.WAIT)
+        discord.unreact(card_channel(cfg, payload), row["discord_message_id"], discord.WAIT)
     except Exception:
         pass
     print(f"draft #{draft_id}: image card v{version} ({payload['image_source']})")
@@ -1392,6 +1445,7 @@ def cmd_check_images(cfg: dict, conn, *, photo_replies: set[str] | None = None) 
     from babebasket import discord
 
     owners = cfg["discord"].get("owner_user_ids", [])
+    discord.BUTTON_TAPS = buttons.emoji_taps(conn)
     waiting = db.drafts(conn, "image_pending")
     if photo_replies is None and any((json.loads(row["payload"]).get("picker") or {}).get("photo_prompt")
                                      for row in waiting):
@@ -1425,6 +1479,12 @@ def cmd_check_images(cfg: dict, conn, *, photo_replies: set[str] | None = None) 
             if notes["last_id"]:
                 payload["feedback_seen"] = notes["last_id"]
             feedback = notes["text"]
+            if note := buttons.pending_note(conn, message_id, payload.get("note_seen")):
+                feedback = " / ".join(t for t in (feedback, note["text"]) if t)
+                if note["kind"] == "text":
+                    taps = taps | {discord.TEXT}
+                payload["note_seen"] = note["id"]
+                db.set_payload(conn, row["id"], payload)
             if decision != "reject" and update_photo_set(cfg, conn, row, payload, notes["messages"], picker_taps):
                 continue
             if notes["last_id"]:
@@ -1752,6 +1812,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("check")
     sub.add_parser("publish")
     sub.add_parser("queue")
+    sub.add_parser("bot", help="answer taps on review-card buttons (runs all the time: com.babebasket.bot)")
     sub.add_parser("forum-setup", help="add the status tags and guide text to [discord] forum_channel_id")
     cs = sub.add_parser("costs", help="what OpenRouter calls cost, per stage and draft")
     cs.add_argument("--days", type=int, default=7)
@@ -1807,6 +1868,11 @@ def main(argv: list[str] | None = None) -> int:
 
         discord._call("POST", f"/channels/{cfg['discord']['channel_id']}/messages",
                       {"content": args.text.replace("\\n", "\n")[:1900], "allowed_mentions": {"parse": []}})
+        return 0
+    if args.cmd == "bot":
+        from babebasket import bot
+
+        bot.run()
         return 0
     if args.cmd == "try":
         cmd_try(cfg, args.store, args.product_id, args.image, args.page)

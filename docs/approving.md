@@ -41,11 +41,28 @@ after publishing or rejection.
 With `[discord] forum_channel_id` set, every new draft is a post in that forum instead of a card in the approval
 channel. The post's first message is the caption card; the image card and its edits follow inside the same post.
 The post's tag shows where the draft is: 🕐 Chờ duyệt, 🖼️ Chờ ảnh, 📦 Trong kho, ✅ Đã đăng, ⚠️ Lỗi đăng,
-❌ Đã bỏ. Finished posts are archived. A pinned **📊 Tổng quan** post is edited in place with the counts and the
-publish queue. Short acks and hints ("Đã nhận…", "rejected", "…nha") are deleted after
-`notice_ttl_seconds` (120). Run `python3 -m babebasket forum-setup` once: it adds the tags and the guide text
-(the bot needs **Manage Channel** and **Manage Threads** on the forum). Drafts already in the approval channel
-finish there.
+❌ Đã bỏ. A post is archived as soon as the reviewer has nothing left to tap (in the queue, or finished), so the
+open list is only the work still to do; archived posts are under **Older posts**. The forum lists the newest post
+first, as a grid of product photos (phone-friendly). A pinned **📊 Tổng quan** post is edited in place with the
+counts and the publish queue. Short acks and hints ("Đã nhận…", "rejected", "…nha") are deleted after
+`notice_ttl_seconds` (120). Run `python3 -m babebasket forum-setup` once: it adds the tags, the guide text and
+the layout (the bot needs **Manage Channel** and **Manage Threads** on the forum). Drafts already in the approval
+channel finish there.
+
+The approval channel becomes the notification feed: one line per batch of new posts, with links. Turn on phone
+notifications for that channel and the `posted` channel only; the forum itself can stay muted.
+
+#### Buttons
+
+With `[discord] buttons = true`, the cards carry buttons instead of reactions: caption number, image style,
+📷 Đổi ảnh SP, ✅ Duyệt, ❌ Bỏ on the caption card; ✅ Vào kho, ❌ Bỏ, ✏️ Sửa ảnh, 🔤 Đổi chữ on the image card.
+A tap turns the chosen button coloured at once; ✏️ and 🔤 open a small form for the change. `check` acts on the
+taps within a minute, as it did with reactions. Typing in the post still works for edits and photos.
+
+Buttons need the always-on bot (`scripts/install_bot_agent.sh`, LaunchAgent `com.babebasket.bot`, logs in
+`data/logs/bot.out`). If it is down, Discord shows "This interaction failed": tap again once it is back.
+Without buttons, a forum post's first message shows only 7 reactions, so the style emojis sit on a second
+message right under the card.
 
 ### Publish queue
 
@@ -62,7 +79,7 @@ For thread drafts, the final status is `published` when every enabled platform s
 
 ### Kiểu ảnh
 
-Tap one style emoji on the caption card before ✅. The approval reply confirms the style.
+Tap one style button (or style emoji) on the caption card before ✅. The approval reply confirms the style.
 If you tap several, the bot uses the first one in this list.
 On an older card, add a style emoji as a reaction yourself.
 
