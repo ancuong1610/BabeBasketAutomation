@@ -27,7 +27,6 @@ class ClassifyTest(unittest.TestCase):
             ("Shampoo & Conditioner After Sun 2in1", "Conditioner; Shampoo"): "hair",
             ("Styling Creme Curlz", "Locken Produkte; Haargel"): "hair",
             ("Hitzeschutzspray Keratin", "Hitzeschutzspray & Co."): "hair",
-            ("Lippenmaske Smushy SOS", "Lippenpflege"): "extra",
             ("Anti Pickel Patches", "Anti Pickel & Mitesser"): "extra",
             ("Augen Roll-On Aqua", "Gesichtspflege"): "extra",
             ("Bartbalsam Barber Club", "Bartpflege"): "extra",
@@ -37,7 +36,9 @@ class ClassifyTest(unittest.TestCase):
             self.assertEqual(cls(name, cats), group, name)
 
     def test_never_sold(self):
-        for name, cats in [("Hornhautraspel", "Fußpflege"), ("Badeschwamm", "Körperreinigung"),
+        for name, cats in [("Lippenmaske Smushy SOS", "Lippenpflege"), ("Lip Balm Mango LSF 50+", "Lippenpflege"),
+                           ("Labello Original", "Lippenpflege"), ("Geschenkset Handcreme + Lippenpflege 2tlg", "Geschenksets"),
+                           ("Hornhautraspel", "Fußpflege"), ("Badeschwamm", "Körperreinigung"),
                            ("Massageöl", "Körperöl"), ("Vitamin D3 Tabletten", "Vitamine"),
                            ("Zahnpasta", "Zahnpasta"), ("Haarglätteisen", "Haarstyling"),
                            ("Eau de Parfum", "Parfum"), ("Spielzeug", "Spielwaren"),

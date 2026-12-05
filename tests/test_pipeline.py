@@ -191,9 +191,9 @@ class ShortlistTest(unittest.TestCase):
 
     def test_one_shade_per_product(self):
         db.upsert_products(self.conn, [
-            item("a", "MAYBELLINE", "Lippenbalsam Lifter Glaze Oil Balm 001 Clear, 5 ml", "Lippenpflege", 4.7, 6000),
-            item("b", "MAYBELLINE", "Lippenbalsam Lifter Glaze Oil Balm 010 Espresso, 5 ml", "Lippenpflege", 4.7, 5900),
-            item("c", "NYX", "Lippenmaske Smushy SOS 01, 12 ml", "Lippenpflege", 4.8, 1300),
+            item("a", "Garnier", "Getönte Tagescreme BB 01 Light, 50 ml", "Gesichtspflege", 4.7, 6000),
+            item("b", "Garnier", "Getönte Tagescreme BB 02 Medium, 50 ml", "Gesichtspflege", 4.7, 5900),
+            item("c", "NYX", "Gesichtsmaske Hydro 01, 12 ml", "Gesichtspflege", 4.8, 1300),
         ])
         self.assertEqual(self.pick({**SHOP, "groups": {"extra": {"per_day": 2, "min_rating": 4.5, "min_reviews": 100}}}),
                          ["a", "c"])

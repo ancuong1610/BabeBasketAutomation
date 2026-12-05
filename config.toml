@@ -23,7 +23,9 @@ dm = ["Sonnenpflege", "Gesichtspflege", "Hautbild", "Wohlbefinden & Stärkung", 
       "Geschenksets", "Pflegeprodukte für Männer"]
 
 # Make-up was dropped on 2026-12-04 (owner): no [groups.makeup], so lip make-up is neither scraped nor picked.
-# To bring it back: [groups.makeup] with per_day = 1 and dm = ["Lippen Make-up"], and per_day = 11 below.
+# Since 2026-12-05 nothing for the lips is sold at all (lip balm and lip masks too): babebasket/catalog.py LIPS.
+# To bring lip make-up back: drop that rule, add [groups.makeup] with per_day = 1 and dm = ["Lippen Make-up"],
+# and per_day = 11 below.
 
 [rossmann]
 # Category page URLs on rossmann.de (no query string). Fill in after running the probe:
@@ -109,7 +111,9 @@ enabled = true
 [instagram]
 # Set INSTAGRAM_ACCESS_TOKEN (Instagram Login) or META_PAGE_ACCESS_TOKEN, plus INSTAGRAM_USER_ID, in .env first.
 # On since 2026-11-22 (account babe._basket): every approved post goes to Threads and Instagram.
-enabled = true
+# Paused 2026-12-04 (owner): the token cannot publish (Meta #10, business restricted); posts go to Threads and
+# Facebook only. Drafts #203 and #216 are on Threads/Facebook but not Instagram. Set true again once reconnected.
+enabled = false
 
 [image]
 # Gemini image model on OpenRouter that uses the shop packshot to make the post image.

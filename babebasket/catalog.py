@@ -4,10 +4,11 @@ Customers: Vietnamese girls and young women (high school to ~35), self-care cons
 Groups (daily quota in config.toml [groups]):
   hair  - shampoo, conditioner, masks, leave-in, oils, styling (no aerosols)
   body  - body lotion/cream/oil, deo (roll-on/stick), hand, foot, shower, scrub, bath salt, intimate care
-  extra - sun care, skincare and lip care, beauty supplements (skin/hair/nails, weight management),
+  extra - sun care, skincare, beauty supplements (skin/hair/nails, weight management),
           gift sets, men's products; must be very well rated (stricter thresholds)
 Never: spray cans that carry a fire warning (cannot be shipped to Vietnam; see make_safety_checker),
-electrical devices, accessories (brushes, sponges, ...), perfume except Jean & Len hair perfume.
+electrical devices, accessories (brushes, sponges, ...), perfume except Jean & Len hair perfume,
+anything for the lips (lipstick, gloss, lip balm, lip masks; owner 2026-12-05).
 """
 
 from __future__ import annotations
@@ -32,7 +33,9 @@ SUPPLEMENT_CATS = re.compile(r"hautbild|wohlbefinden|vitamine|mineralstoffe|abne
 SUPPLEMENT_FORM = re.compile(r"kapseln|tabletten|dragees|pulver|trinkampullen|shot\b|gummies", re.I)
 BEAUTY_SUPPLEMENT = re.compile(r"haut|haar|nägel|biotin|kollagen|collagen|hyaluron|beauty|glow|abnehm|figur|sättigung", re.I)
 
-# Coloured lip make-up (shades matter: these posts carry swatch photos). Lip balm stays in "extra".
+# Nothing for the lips is sold (owner 2026-12-05: "Bỏ hết son đi"), not even lip balm: classify() drops LIPS.
+LIPS = re.compile(r"lippe|\blip(?!id|ikar|o)|labello", re.I)
+# Coloured lip make-up (shades matter: these posts carried swatch photos). Unreachable while LIPS is dropped.
 MAKEUP = re.compile(r"lippen make-up|lippenstift|lipstick|lip ?gloss|lip ?oil|lip ?tint|lip ?stain|liquid lip|"
                     r"lip ?lacquer|lip ?cream|lipliner|lippenkonturenstift|lip ?plumper", re.I)
 
@@ -48,8 +51,8 @@ GROUP_RULES = [
     ("body", re.compile(r"bodylotion|körper|hautcreme|deo|handcreme|handmaske|fuß|duschgel|dusch|"
                         r"peeling|body scrub|badesalz|badezusatz|intim", re.I)),
     ("makeup", MAKEUP),                                                                     # lip make-up (shades)
-    ("extra", re.compile(r"gesicht|tagescreme|nachtcreme|serum|augen|feuchtigkeitscreme|lippe|pickel|mitesser",
-                         re.I)),                                                            # skincare, lip care
+    ("extra", re.compile(r"gesicht|tagescreme|nachtcreme|serum|augen|feuchtigkeitscreme|pickel|mitesser",
+                         re.I)),                                                            # skincare
 ]
 
 
@@ -58,6 +61,8 @@ def classify(product: dict) -> tuple[str | None, str]:
     text = f"{product.get('name', '')} | {product.get('categories', '')}"
     if EXCLUDE.search(text):
         return None, f"excluded type ({EXCLUDE.search(text).group(0)})"
+    if LIPS.search(text):
+        return None, f"lip product ({LIPS.search(text).group(0)}), not sold"
     if re.search(r"adventskalender", text, re.I) and re.search(r",\s*[\d.,]+\s*g\b", product.get("name", "")):
         return None, "food advent calendar (sold by weight)"
     if PERFUME.search(text):

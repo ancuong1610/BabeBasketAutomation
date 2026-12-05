@@ -28,10 +28,11 @@ def build(payload, out, cfg, **kw):
 
 
 class SelectionTest(unittest.TestCase):
-    def test_lip_makeup_is_its_own_group_lip_balm_is_not(self):
-        self.assertEqual(catalog.classify({"name": "Lipgloss Lifter Gloss 005 Petal, 5,4 ml"})[0], "makeup")
-        self.assertEqual(catalog.classify({"name": "Lippenstift Matte Ink 20, 5 ml"})[0], "makeup")
-        self.assertEqual(catalog.classify({"name": "Lippenpflege Original, 4,8 g"})[0], "extra")
+    def test_nothing_for_the_lips_is_sold(self):  # owner 2026-12-05
+        for name in ["Lipgloss Lifter Gloss 005 Petal, 5,4 ml", "Lippenstift Matte Ink 20, 5 ml",
+                     "Lippenpflege Original, 4,8 g"]:
+            self.assertIsNone(catalog.classify({"name": name})[0], name)
+        self.assertEqual(catalog.classify({"name": "Lipid Bodylotion, 400 ml"})[0], "body")
 
     def test_shade_from_name(self):
         self.assertEqual(scene.shade_of("Lipgloss Lifter Gloss 005 Petal, 5,4 ml"), "005 Petal")
