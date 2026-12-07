@@ -1627,6 +1627,28 @@ def send_publish_confirmation(cfg: dict, conn, row, payload: dict) -> None:
     db.set_payload(conn, draft_id, payload)
 
 
+def info_comment(cfg: dict, conn, draft_id: int, platform: str, payload: dict, post: dict) -> str:
+    """Comment the product facts (image labels + pack size) under the new post, once; a failure never touches it."""
+    from babebasket import meta, threads
+
+    text = llm.product_info(payload.get("draft") or {}, payload.get("product") or {})
+    if not text:
+        return "💬 Không có thông tin sản phẩm để bình luận."
+    try:
+        if platform == "threads":
+            post["info_comment"] = threads.reply(post["id"], text)["id"]
+        else:
+            version = cfg.get("meta", {}).get("graph_version", meta.DEFAULT_GRAPH_VERSION)
+            post["info_comment"] = meta.facebook_comment(post["id"], text, graph_version=version)["id"]
+        note = "💬 Đã bình luận thông tin sản phẩm dưới bài."
+    except (Exception, SystemExit) as err:  # not retried: a lost answer could mean a double comment
+        post["info_comment_error"] = " ".join(str(err).split())[:200]
+        note = f"⚠️ Chưa bình luận được thông tin sản phẩm: {post['info_comment_error'][:150]}"
+        print(f"! draft #{draft_id} {platform} info comment failed: {err}", file=sys.stderr)
+    db.set_payload(conn, draft_id, payload)
+    return note
+
+
 def _publish_ready(cfg: dict, conn, enabled: list[str]) -> None:
     from babebasket import discord, meta, threads
 
@@ -1728,7 +1750,9 @@ def _publish_ready(cfg: dict, conn, enabled: list[str]) -> None:
                     payload["published_image_url"] = image_url
                 link = post["permalink"] or "chưa lấy được link"
                 reply = f"{emoji} Đã đăng draft #{draft_id} lên {label}: {link}"
-                db.set_payload(conn, draft_id, payload)
+                db.set_payload(conn, draft_id, payload)  # saved before the reply: the post itself is live
+                if platform in ("threads", "facebook") and cfg.get(platform, {}).get("info_comment"):
+                    reply += "\n" + info_comment(cfg, conn, draft_id, platform, payload, posted[platform])
                 print(f"draft #{draft_id}: published on {label} {post['permalink']}")
             try:
                 discord.reply(channel, progress_card, reply)

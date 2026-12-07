@@ -344,6 +344,34 @@ class LlmOutputTest(unittest.TestCase):
         self.assertEqual(llm.validate(GOOD_DRAFT), [])
         self.assertEqual(llm.warnings(GOOD_DRAFT), [])
 
+    def test_comment_is_the_image_labels_with_the_pack_size(self):
+        self.assertEqual(llm.product_info(GOOD_DRAFT, {"brand": "Balea", "name": "Haarkur Glow, 200 ml"}),
+                         "Kem ủ tóc Balea Glow – 200ml\n• Ủ 5 phút sau khi gội\n• Tóc mượt hơn\n• Dành cho tóc khô")
+        pair = {"name": "Shampoo Glow, 250 ml", "pair": {"name": "Spülung Glow, 200 ml"}}
+        self.assertTrue(llm.product_info(GOOD_DRAFT, pair).startswith("Kem ủ tóc Balea Glow – gội 250ml + xả 200ml\n"))
+        self.assertEqual(llm.product_info(GOOD_DRAFT, {"name": "Geschenkset 2tlg, 1 St"}).split("\n")[0],
+                         "Kem ủ tóc Balea Glow")
+        self.assertEqual(llm.product_info({}, {"brand": "Balea", "name": "Haarkur Glow, 200 ml"}),
+                         "Balea Haarkur Glow, 200 ml")
+
+    def test_pack_size(self):
+        for name, size in [("Haarkur, 200 ml", "200ml"), ("Haarpuder VOLUMEN, 10 g", "10g"), ("Duschgel 3x250 ml", "3 x 250ml"),
+                           ("Stift Set (2x4,8 g), 9,6 g", "9,6g"), ("Bodylotion, 1 l", "1l"), ("Set 2tlg, 1 St", "")]:
+            self.assertEqual(llm.pack_size(name), size, name)
+
+    def test_card_shows_the_comment_and_stays_under_discords_limit(self):
+        from babebasket import discord
+
+        long = {**GOOD_DRAFT, "captions": [{"style": "s", "text": "x" * 1400}] * 4}
+        card = discord.build_card(1, product("1"), {"shelf_eur": 3.0, "coupon_pct": 0, "cost_eur": 3.0}, long,
+                                  ["w" * 900])
+        fields = {f["name"]: f["value"] for f in card["embeds"][0]["fields"]}
+        self.assertEqual(fields["💬 Bình luận dưới bài (Threads, Facebook)"],
+                         llm.product_info(GOOD_DRAFT, product("1")))
+        text = sum(len(str(v)) for e in card["embeds"] for v in
+                   [e.get("title", ""), e.get("description", "")] + [f["name"] + f["value"] for f in e.get("fields", [])])
+        self.assertLessEqual(text, 6000)
+
     def test_forbidden_word_and_llm_prices_are_caught(self):
         bad = {**GOOD_DRAFT, "captions": [{"style": "a", "text": "Tiết kiệm tiền nha"},
                                           {"style": "b", "text": "Chỉ 120k thôi"},

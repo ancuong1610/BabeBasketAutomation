@@ -91,6 +91,16 @@ def publish(text: str, image_url: str | None = None, wait_s: int = 60, extra_ima
     return {"id": media, "permalink": link}
 
 
+def reply(media_id: str, text: str, wait_s: int = 60) -> dict:
+    """A text reply from the shop's account under its own post (needs the threads_manage_replies permission)."""
+    uid = request_json(_url("me", fields="id"))["id"]
+    container = request_json(_url(f"{uid}/threads", media_type="TEXT", text=text[:MAX_CHARS], reply_to_id=media_id),
+                             method="POST")["id"]
+    _wait(container, wait_s)
+    # Never retried automatically, like publish(): a retry after a lost reply could post twice.
+    return {"id": request_json(_url(f"{uid}/threads_publish", creation_id=container), method="POST", retries=0)["id"]}
+
+
 def _save(access_token: str, source: str, expires_in=None) -> None:
     TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
     TOKEN_FILE.write_text(json.dumps({

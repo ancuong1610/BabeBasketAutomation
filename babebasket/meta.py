@@ -253,6 +253,14 @@ def facebook_setup(page_name: str = "", graph_version: str = DEFAULT_GRAPH_VERSI
             "tasks": page.get("tasks")}
 
 
+def facebook_comment(post_id: str, message: str, *, graph_version: str = DEFAULT_GRAPH_VERSION) -> dict:
+    """A comment from the Page under its own post. Needs pages_manage_engagement on the Page token."""
+    _, page_token = facebook_page()
+    # Never retried automatically: a retry after a lost answer could comment twice.
+    return {"id": _request(graph_version, page_token, f"{post_id}/comments", method="POST", message=message,
+                           retries=0)["id"]}
+
+
 def facebook_publish(message: str, image_url: str | None = None, extra_images: list[str] | None = None,
                      *, graph_version: str = DEFAULT_GRAPH_VERSION) -> dict:
     if len(message) > FACEBOOK_MAX_CHARS:

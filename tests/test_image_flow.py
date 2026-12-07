@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from babebasket import cli, db, discord, threads
+from babebasket import meta, cli, db, discord, threads
 
 CFG = {
     "discord": {"channel_id": "CH", "owner_user_ids": []},
@@ -240,6 +240,71 @@ class FlowTest(unittest.TestCase):
             cli.cmd_publish(CFG, self.conn)
         url.assert_called_once_with("CH", "IMG1")
         self.assertEqual(self.row(draft_id)[0], "published")
+
+
+class InfoCommentTest(FlowTest):
+    """Right after a post goes live on Threads/Facebook, the image labels + pack size go under it as a comment, once."""
+
+    def publish(self, **comment):
+        draft_id = caption_approved(self.conn)
+        cli.cmd_images(CFG, self.conn)
+        self.decide("accept")
+        cfg = {**CFG, "threads": {"enabled": True, "info_comment": True},
+               "facebook": {"enabled": True, "info_comment": True}}
+        with mock.patch.object(discord, "card_image_url", return_value="https://cdn/img.jpg"), \
+                mock.patch.object(threads, "maybe_refresh", return_value=False), \
+                mock.patch.object(threads, "publish", return_value={"id": "T", "permalink": "https://t/p"}), \
+                mock.patch.object(meta, "facebook_publish", return_value={"id": "F", "permalink": "https://f/p"}), \
+                mock.patch.object(threads, "reply", **comment) as t_reply, \
+                mock.patch.object(meta, "facebook_comment", **comment) as f_comment:
+            cli.cmd_publish(cfg, self.conn)
+            cli.cmd_publish(cfg, self.conn)  # a second run never comments again
+        return draft_id, t_reply, f_comment
+
+    def test_comment_under_both_new_posts(self):
+        draft_id, t_reply, f_comment = self.publish(return_value={"id": "C1"})
+        self.assertEqual(t_reply.call_count, 1)
+        self.assertEqual(f_comment.call_count, 1)
+        self.assertEqual(t_reply.call_args[0][0], "T")
+        self.assertEqual(f_comment.call_args[0][0], "F")
+        self.assertEqual(t_reply.call_args[0][1], f_comment.call_args[0][1])
+        status, payload = self.row(draft_id)
+        self.assertEqual(status, "published")
+        self.assertEqual([payload["posted"][p]["info_comment"] for p in ("threads", "facebook")], ["C1", "C1"])
+
+    def test_a_failed_comment_leaves_the_post_published(self):
+        draft_id, t_reply, f_comment = self.publish(side_effect=RuntimeError("HTTP 403 permission"))
+        self.assertEqual((t_reply.call_count, f_comment.call_count), (1, 1))
+        status, payload = self.row(draft_id)
+        self.assertEqual(status, "published")
+        self.assertIn("403", payload["posted"]["facebook"]["info_comment_error"])
+
+    def test_reply_request_points_at_the_post_and_publishes_once(self):
+        calls = []
+
+        def fake_request(url, method="GET", **kw):
+            calls.append((url, kw.get("retries")))
+            if "threads_publish" in url:
+                return {"id": "REPLY1"}
+            if "fields=status" in url:
+                return {"status": "FINISHED"}
+            return {"id": "C1"} if "/threads?" in url else {"id": "USER1"}
+
+        with mock.patch.object(threads, "request_json", side_effect=fake_request), \
+                mock.patch.object(threads, "_url", side_effect=lambda path, **q: path + "?" + "&".join(f"{k}={v}" for k, v in q.items())), \
+                mock.patch.object(threads.time, "sleep"):
+            self.assertEqual(threads.reply("MEDIA1", "Kem ủ – 200ml"), {"id": "REPLY1"})
+        self.assertTrue(any("reply_to_id=MEDIA1" in url for url, _ in calls))
+        self.assertEqual([r for url, r in calls if "threads_publish" in url], [0])
+
+
+    def test_facebook_comment_is_posted_once_on_the_post(self):
+        with mock.patch.object(meta, "facebook_page", return_value=("PAGE", "tok")), \
+                mock.patch.object(meta, "_request", return_value={"id": "COMMENT1"}) as request:
+            self.assertEqual(meta.facebook_comment("PAGE_POST1", "Kem ủ – 200ml"), {"id": "COMMENT1"})
+        args, kwargs = request.call_args
+        self.assertEqual((args[2], kwargs["method"], kwargs["message"], kwargs["retries"]),
+                         ("PAGE_POST1/comments", "POST", "Kem ủ – 200ml", 0))
 
 
 class FixByReplyTest(FlowTest):

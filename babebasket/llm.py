@@ -287,6 +287,38 @@ def image_labels(draft: dict) -> dict:
     }
 
 
+INFO_MAX = 500  # one Threads post
+SIZE = re.compile(r"(?:(\d+)\s*x\s*)?(\d+(?:[.,]\d+)*)\s*(ml|l|g|kg)\b", re.I)  # same as pricing.SIZE
+
+
+def pack_size(name: str) -> str:
+    """'Haarkur Total Repair, 200 ml' -> '200ml'; '(2x4,8 g), 9,6 g' -> '9,6g' (the last size is the whole pack)."""
+    sizes = list(SIZE.finditer(name or ""))
+    if not sizes:
+        return ""
+    count, amount, unit = sizes[-1].groups()
+    return f"{count} x {amount}{unit.lower()}" if count else f"{amount}{unit.lower()}"
+
+
+def product_info(draft: dict, product: dict) -> str:
+    """The comment posted under the Threads and Facebook post: the image labels plus the pack size.
+
+    'Ủ tóc Gliss Total Repair 1 Phút – 200ml', then the label points and who it is for, one per line.
+    """
+    labels = image_labels(draft)
+    title = labels["title"] or f"{product.get('brand') or ''} {product.get('name') or ''}".strip()
+    size = pack_size(product.get("name") or "")
+    pair = product.get("pair") or {}
+    pair_size = pack_size(pair.get("name") or "") if pair else ""
+    if pair_size and size:
+        size = f"gội {size} + xả {pair_size}"
+    lines = [f"{title} – {size}" if labels["title"] and size else title]  # the shop's name already has the size
+    lines += [f"• {p}" for p in labels["points"]]
+    if labels["subtitle"]:
+        lines.append(f"• {labels['subtitle']}")
+    return "\n".join(line for line in lines if line and line.strip())[:INFO_MAX]
+
+
 def warnings(draft: dict, had_reviews: bool = True) -> list[str]:
     """Soft issues shown on the Discord card."""
     out = [] if had_reviews else [NO_REVIEWS_WARNING]

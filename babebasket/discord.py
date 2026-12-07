@@ -19,7 +19,7 @@ import re
 from pathlib import Path
 
 from babebasket.http import request_json, request_multipart
-from babebasket.llm import image_labels
+from babebasket.llm import image_labels, product_info
 from babebasket.pricing import vnd
 
 API = "https://discord.com/api/v10"
@@ -107,6 +107,9 @@ def price_note(product: dict, quote: dict) -> str:
     return "(giá thường, không coupon)"
 
 
+EMBED_BUDGET = 5800  # Discord's limit is 6000 characters of embed text; JSON length over-counts, so this is safe
+
+
 def build_card(draft_id: int, product: dict, quote: dict, draft: dict, warnings: list[str],
                has_image: bool = False, buttons: bool = False) -> dict:
     labels = image_labels(draft)
@@ -147,6 +150,9 @@ def build_card(draft_id: int, product: dict, quote: dict, draft: dict, warnings:
     if pair:
         fields[1]["name"] = "Shelf price (gội + xả)"
         fields[2]["name"] = "Rating gội"
+    info = product_info(draft, product)
+    if info:
+        fields.append({"name": "💬 Bình luận dưới bài (Threads, Facebook)", "value": info[:1024], "inline": False})
     if warnings:
         fields.append({"name": "⚠️ Check", "value": "\n".join(warnings)[:1024], "inline": False})
 
@@ -181,6 +187,9 @@ def build_card(draft_id: int, product: dict, quote: dict, draft: dict, warnings:
                    "📷 đổi ảnh sản phẩm gốc: bấm 📷 · bot phản hồi trong khoảng 1 phút"
                    "\n· Kiểu ảnh: 🏪 trong cửa hàng (mặc định, có chữ) · 🎨 flat lay · 🤲 cận tay · 🫧 kết cấu "
                    "(3 kiểu sau: ảnh không chữ)")
+    over = sum(len(json.dumps(e, ensure_ascii=False)) for e in embeds) - EMBED_BUDGET
+    if over > 0:  # Discord refuses more than 6000 characters of embed text per message; shorten the description
+        embeds[0]["description"] = embeds[0]["description"][:max(500, len(embeds[0]["description"]) - over)]
     card = {
         "content": content,
         "embeds": embeds,

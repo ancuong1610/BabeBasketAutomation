@@ -99,6 +99,9 @@ expire_after_days = 3    # waiting caption/image cards older than this are close
 # Post approved drafts (✅ + caption number on Discord) to the Threads account of THREADS_ACCESS_TOKEN.
 # The token is renewed automatically every 7 days; a new token pasted into .env always wins.
 enabled = true
+# Right after a post goes live, comment under it with the image labels + pack size (shown on the review card as
+# "💬 Bình luận dưới bài"). One try, never repeated. Needs threads_manage_replies.
+info_comment = true
 
 [meta]
 graph_version = "v21.0"
@@ -107,6 +110,9 @@ graph_version = "v21.0"
 # Page token saved by `python3 -m babebasket facebook-setup` (data/facebook_page.json, never expires),
 # or META_PAGE_ACCESS_TOKEN + FACEBOOK_PAGE_ID in .env. On since 2026-11-22 (Page Babe Basket).
 enabled = true
+# Comment the image labels + pack size under each new post, like [threads]. Needs pages_manage_engagement on the
+# Page token (re-run facebook-setup after granting it); without it the comment fails and the post stays published.
+info_comment = true
 
 [instagram]
 # Set INSTAGRAM_ACCESS_TOKEN (Instagram Login) or META_PAGE_ACCESS_TOKEN, plus INSTAGRAM_USER_ID, in .env first.

@@ -73,6 +73,14 @@ inside `window_start`–`window_end` (Berlin time). Posts that do not fit roll o
 overdue backlog still goes out one at a time, at least the minimum gap apart. `python3 -m babebasket queue`
 lists what is waiting. Drafts without a slot (and `enabled = false`) post immediately as before.
 
+### Product facts under the post (Threads, Facebook)
+
+With `info_comment = true` under `[threads]` and `[facebook]`, right after a draft goes live the bot comments under
+it with the image labels plus the pack size from the product name ("Ủ tóc Gliss Total Repair 1 Phút – 200ml",
+then one point per line). The caption card shows that text as "💬 Bình luận dưới bài (Threads, Facebook)" before
+✅. Each comment is tried once: if it fails (Threads token without `threads_manage_replies`, Page token without
+`pages_manage_engagement`), the post stays published and the draft thread says why.
+
 Drafts move from `pending` to `approved` (caption), `image_pending`, then `ready` (image).
 For thread drafts, the final status is `published` when every enabled platform succeeds or
 `publish_failed` if any platform fails permanently.
