@@ -119,22 +119,35 @@ K1_SPOTS = ["near the top edge", "near the bottom edge", "on the left side", "on
             "in one top corner", "in one bottom corner"]
 K1_PROPS = ("Set: {setup}. Keep it simple, real and quiet, like a stylist's editorial photo, most of the background "
             "left empty, in soft colours that go with the packaging.{scent}")
-K1_SCENT = (" Also add two or three small hints of what the product smells of (from the shop's description): "
-            "{items}, e.g. one slice, a few petals or pieces, never whole piles, placed {spot}.")
+# 2026-12-10: the cookie test showed five kinds of crumbs and pebbles; the owner wants the scent's one real thing,
+# whole and easy to see ("cả bánh quy hoặc bánh quy cắn dở"), and nothing that clashes with food.
+K1_SCENT = (" Show what the product smells of, placed {spot}: {hero}. Make it clearly recognisable: real, whole and "
+            "in focus (a whole cookie or one with a bite taken out, a whole fruit or a clean slice, a whole flower), "
+            "not crumbs or scattered bits.{more} Nothing else edible.")
+K1_MORE = " Next to it, smaller: {items}."
 K1_PROPS_RULE = ("Place things casually and ASYMMETRICALLY: different sizes and distances, some partly cut off by "
                  "the frame. NOT one in every corner, NOT mirrored, NOT a frame or pattern around the product. "
                  "Props are small, never cover or touch the label and never compete with the product.")
 
 
+NOT_WITH_FOOD = ("pebbles",)   # stones next to a cookie or fruit look wrong
+
+
 def k1_props(product: dict, scent: list[str] | None = None) -> str:
-    """The flat lay's props for this product: its own set-up and, if the shop names a scent, a hint of it."""
+    """The flat lay's props for this product: its own set-up and, if the name gives a scent, that one thing."""
     import zlib
 
     key = str(product.get("mood_seed") or product.get("product_id") or product.get("name") or "")
     n = zlib.crc32(key.encode())
-    setup = K1_SETUPS[n % len(K1_SETUPS)]
+    setups = K1_SETUPS
+    if scent and any(not any(word in prop for word in NON_FOOD) for prop in scent):
+        setups = [x for x in K1_SETUPS if not any(word in x for word in NOT_WITH_FOOD)]
+    setup = setups[n % len(setups)]
     spot = K1_SPOTS[(n // len(K1_SETUPS)) % len(K1_SPOTS)]
-    hint = K1_SCENT.format(items=", ".join(scent), spot=spot) if scent else ""
+    hint = ""
+    if scent:
+        more = K1_MORE.format(items=", ".join(scent[1:])) if len(scent) > 1 else ""
+        hint = K1_SCENT.format(hero=scent[0], more=more, spot=spot)
     return K1_PROPS.format(setup=setup, scent=hint)
 
 
@@ -157,8 +170,11 @@ SCENT_PROPS = [
     (r"feige|\bfig\b", "fresh figs"),
     (r"vanill", "vanilla pods and vanilla flowers"),
     (r"schoko|chocolate|kakao|cocoa", "chocolate pieces and cocoa beans"),
-    (r"cookie|keks|kuchen|\bcake|cupcake|macaron|zuckerwatte|cotton candy|candy|bonbon|karamell|caramel|toffee|"
-     r"marshmallow|praline|dessert", "cookies, macarons and sweets"),
+    (r"cookie|keks|biscuit", "one or two whole cookies, one with a bite taken out"),
+    (r"\bcake|kuchen|cupcake|muffin", "a small cupcake"),
+    (r"macaron", "a few macarons"),
+    (r"karamell|caramel|toffee", "a few caramel pieces"),
+    (r"zuckerwatte|cotton candy|candy|bonbon|marshmallow|praline|dessert", "a few sweets"),
     (r"honig(?!melone)|honey(?! ?melon)", "a piece of honeycomb and a honey dipper"),
     (r"mandel|almond", "almonds"),
     (r"pistazie|pistachio", "pistachios"),
@@ -186,15 +202,19 @@ SCENT_PROPS = [
     (r"avocado", "avocado halves"),
     (r"hafer|\boats?\b", "oats"),
 ]
+NON_FOOD = ("flower", "blossom", "rose", "orchid", "lavender", "peon", "aloe", "mint", "tea leaves", "rosemary",
+            "eucalyptus", "olive branch", "oats")
 SCENT_PROPS = [(re.compile(pattern, re.I), prop) for pattern, prop in SCENT_PROPS]
-MAX_SCENT_PROPS = 3
+MAX_SCENT_PROPS = 2
+COOKIE, CHOCOLATE = "one or two whole cookies, one with a bite taken out", "chocolate pieces and cocoa beans"
 
 
 def scent_props(product: dict, detail: dict | None = None) -> list[str]:
-    """Things to show next to the product in the flat lay: what its name and shop text say it smells of / holds.
+    """Things to show next to the product in the flat lay: what its name (else its shop text) says it smells of.
 
     'Handcreme Orange & Vanille' -> ['fresh orange and mandarin slices', 'vanilla pods and vanilla flowers'].
-    The name counts first; at most MAX_SCENT_PROPS. [] when nothing is named (the plain props are used then)."""
+    The shop text counts only when the name names nothing; at most MAX_SCENT_PROPS, the first is the main one.
+    [] when nothing is named (the plain props are used then)."""
     detail = detail or {}
     pair = product.get("pair") or {}
     texts = [f"{product.get('name') or ''} {pair.get('name') or ''}",
@@ -202,10 +222,26 @@ def scent_props(product: dict, detail: dict | None = None) -> list[str]:
              detail.get("description") or ""]
     found: list[str] = []
     for text in texts:
-        hits = sorted((m.start(), prop) for rx, prop in SCENT_PROPS if (m := rx.search(text)))
-        for _, prop in hits:
+        # In shop text a word next to "Duft"/"duftet" (Zitrusduft, Duft von Vanille) is the scent; an oil is not.
+        hits = sorted((not re.search(r"duft", text[max(0, m.start() - 25):m.end() + 25], re.I), m.start(), prop)
+                      for rx, prop in SCENT_PROPS if (m := rx.search(text)))
+        for _, _, prop in hits:
             if prop not in found:
                 found.append(prop)
+        if found:  # the name already says it: words deep in the description (oils, extracts) stay out
+            break
+    if COOKIE in found and CHOCOLATE in found:  # "Dark Chocolate Cookie" is one cookie, not two things
+        # Owner 2026-12-10: a chocolate cookie is a cocoa-dough cookie, NOT a golden chocolate-chip cookie.
+        name = f"{product.get('name') or ''} {pair.get('name') or ''}"
+        if re.search(r"chip", name, re.I):
+            cookie = "one or two whole chocolate-chip cookies, one with a bite taken out"
+        elif re.search(r"dark|zartbitter|dunkle", name, re.I):
+            cookie = ("one or two whole DARK chocolate cookies, one with a bite taken out: deep dark-brown cocoa "
+                      "dough with dark chocolate chunks, not a golden chocolate-chip cookie")
+        else:
+            cookie = ("one or two whole chocolate cookies, one with a bite taken out: brown cocoa dough, "
+                      "not a golden chocolate-chip cookie")
+        found = [cookie if p == COOKIE else p for p in found if p != CHOCOLATE]
     return found[:MAX_SCENT_PROPS]
 
 

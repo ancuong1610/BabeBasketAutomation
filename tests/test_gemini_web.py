@@ -95,7 +95,9 @@ class StyleTest(unittest.TestCase):
     def test_k1_hints_at_the_scent_subtly(self):
         text = self._prompt("k1", scent=["fresh orange and mandarin slices", "vanilla pods and vanilla flowers"])
         self.assertIn("smells of", text)
-        self.assertIn("fresh orange and mandarin slices, vanilla pods and vanilla flowers", text)
+        self.assertIn("smells of, placed", text)
+        self.assertIn(": fresh orange and mandarin slices. Make it clearly recognisable", text)
+        self.assertIn("Next to it, smaller: vanilla pods and vanilla flowers.", text)
         self.assertIn("never cover or touch the label", text)
         self.assertIn("ASYMMETRICALLY", text)
         self.assertNotIn("smells of", self._prompt("k1"))

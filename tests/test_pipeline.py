@@ -758,7 +758,7 @@ class BuildImageTest(unittest.TestCase):
         detail = {"description": "Mit dem zarten Duft von Vanille."}
         cli.build_image(dict(IMAGE_PAYLOAD, product=product, detail=detail, style="k1"), self.out, {},
                         fetch_bytes=lambda url: _png(), gen=self._gen(None))
-        self.assertEqual(self.gen_kwargs["scent"], ["orchid flowers", "vanilla pods and vanilla flowers"])
+        self.assertEqual(self.gen_kwargs["scent"], ["orchid flowers"])   # the name names it: the text waits
         cli.build_image(dict(IMAGE_PAYLOAD, product=product, detail=detail), self.out, {},
                         fetch_bytes=lambda url: _png(), gen=self._gen(None))
         self.assertNotIn("scent", self.gen_kwargs)
@@ -1008,18 +1008,39 @@ class ScentPropsTest(unittest.TestCase):
 
         self.assertEqual(scent_props({"name": "Handcreme Orange & Vanille, 75 ml"}),
                          ["fresh orange and mandarin slices", "vanilla pods and vanilla flowers"])
-        self.assertEqual(scent_props({"name": "Handcreme Cookie Dough"}), ["cookies, macarons and sweets"])
         self.assertEqual(scent_props({"name": "Handcreme Granatapfel"}), ["pomegranate halves and seeds"])
         self.assertEqual(scent_props({"name": "Handcreme Rosemary & Ginger"}),
                          ["rosemary sprigs", "fresh ginger root"])
+        # the name wins: an oil in the description does not join in
+        self.assertEqual(scent_props({"name": "Handcreme Orchidee"}, {"description": "mit Mandelöl"}), ["orchid flowers"])
+        # no scent in the name: the shop text's "...duft" word comes first, ahead of an oil
         self.assertEqual(scent_props({"name": "Bodylotion straffend"},
-                                     {"description": "Der fruchtige Zitrusduft belebt."}),
-                         ["fresh orange and mandarin slices"])
+                                     {"description": "Mit Mandelöl. Der fruchtige Zitrusduft belebt."}),
+                         ["fresh orange and mandarin slices", "almonds"])
 
-    def test_nothing_named_means_no_props_and_at_most_three(self):
+    def test_a_chocolate_cookie_is_one_whole_cookie(self):
+        """Owner 2026-12-10: show the cookie whole (or bitten), not chocolate bits and crumbs."""
+        from babebasket.scene import scent_props
+
+        dark = scent_props({"name": "Duschgel Dark Chocolate Cookie, 250 ml"})
+        self.assertEqual(len(dark), 1)
+        self.assertIn("DARK chocolate cookies", dark[0])
+        self.assertIn("not a golden chocolate-chip cookie", dark[0])
+        self.assertIn("chocolate-chip", scent_props({"name": "Bodylotion Chocolate Chip Cookie"})[0])
+        self.assertIn("brown cocoa dough", scent_props({"name": "Cremedusche Schoko Keks"})[0])
+
+    def test_nothing_named_means_no_props_and_at_most_two(self):
         from babebasket.scene import MAX_SCENT_PROPS, scent_props
 
         self.assertEqual(scent_props({"name": "Shampoo Seidenglanz, 300 ml"}), [])
-        many = scent_props({"name": "Erdbeer Kiwi"}, {"description": "Kokos, Vanille, Honig, Mandel, Zimt"})
-        self.assertEqual(len(many), MAX_SCENT_PROPS)
-        self.assertEqual(many[0], "fresh strawberries")
+        self.assertEqual(MAX_SCENT_PROPS, 2)
+        self.assertEqual(scent_props({"name": "Erdbeer Kokos Vanille Honig"}),
+                         ["fresh strawberries", "coconut halves"])
+
+    def test_no_pebbles_next_to_food(self):
+        from babebasket import scene
+
+        food = {scene.k1_props({"product_id": str(i)}, ["fresh strawberries"]) for i in range(60)}
+        self.assertFalse(any("pebbles" in text for text in food))
+        flowers = {scene.k1_props({"product_id": str(i)}, ["orchid flowers"]) for i in range(60)}
+        self.assertTrue(any("pebbles" in text for text in flowers))
