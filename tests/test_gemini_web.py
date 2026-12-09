@@ -92,6 +92,20 @@ class StyleTest(unittest.TestCase):
         self.assertNotIn("22%", text)
         self.assertIn("Mixa", text)
 
+    def test_k1_hints_at_the_scent_subtly(self):
+        text = self._prompt("k1", scent=["fresh orange and mandarin slices", "vanilla pods and vanilla flowers"])
+        self.assertIn("smells of", text)
+        self.assertIn("fresh orange and mandarin slices, vanilla pods and vanilla flowers", text)
+        self.assertIn("never cover or touch the label", text)
+        self.assertIn("ASYMMETRICALLY", text)
+        self.assertNotIn("smells of", self._prompt("k1"))
+
+    def test_k1_set_up_differs_between_products_but_not_for_one(self):
+        setups = {scene.k1_props({"product_id": str(i)}) for i in range(40)}
+        self.assertGreaterEqual(len(setups), 6)
+        self.assertEqual(scene.k1_props({"product_id": "7"}), scene.k1_props({"product_id": "7"}))
+        self.assertEqual(scene.k1_props({"product_id": "8", "mood_seed": "7"}), scene.k1_props({"product_id": "7"}))
+
     def test_k0_stays_the_default_hand_in_aisle(self):
         text = self._prompt()
         self.assertIn("aisle", text)

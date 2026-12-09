@@ -28,7 +28,10 @@ EXCLUDE = re.compile(
     r"\bkinder|kinder(dusch|shampoo|pflege|zahn|sonnen)|\bbaby|babypflege|kleinkind",
     re.I,
 )
-PERFUME = re.compile(r"parfum|perfume|eau de |body ?mist|duftspray", re.I)
+PERFUME = re.compile(r"parfum(?!frei)|perfume|eau de |body ?mist|duftspray", re.I)
+# Hand creams sell for a good price (owner 2026-12-09): [shortlist] hand_cream_weight ranks them higher.
+HAND_CREAM = re.compile(r"handcreme|hand- ?(?:&|und) ?nagel|handbalsam|handlotion|handserum|handmaske|"
+                        r"hand ?cream|hand ?balm", re.I)
 SUPPLEMENT_CATS = re.compile(r"hautbild|wohlbefinden|vitamine|mineralstoffe|abnehmprodukte|nahrungserg", re.I)
 SUPPLEMENT_FORM = re.compile(r"kapseln|tabletten|dragees|pulver|trinkampullen|shot\b|gummies", re.I)
 BEAUTY_SUPPLEMENT = re.compile(r"haut|haar|nägel|biotin|kollagen|collagen|hyaluron|beauty|glow|abnehm|figur|sättigung", re.I)
@@ -47,7 +50,7 @@ GROUP_RULES = [
     ("hair", re.compile(r"shampoo|conditioner|spülung|haarkur|haarmaske|leave-in|haaröl|haarserum|"
                         r"haarstyling|haarpflege|haarparfum|haarmilch|haarwasser|haarpuder|haargel|stylinggel|"
                         r"haarwachs|styling|locken|hitzeschutz|frizz|volumenspray|schaumfestiger", re.I)),
-    ("extra", re.compile(r"sonne|\blsf\b|\bspf\b|after sun", re.I)),                         # sun care
+    ("extra", re.compile(r"sonne(?!nblume)|\blsf\b|\bspf\b|after sun", re.I)),                         # sun care
     ("body", re.compile(r"bodylotion|körper|hautcreme|deo|handcreme|handmaske|fuß|duschgel|dusch|"
                         r"peeling|body scrub|badesalz|badezusatz|intim", re.I)),
     ("makeup", MAKEUP),                                                                     # lip make-up (shades)

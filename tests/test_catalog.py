@@ -58,6 +58,10 @@ class ClassifyTest(unittest.TestCase):
         self.assertIsNone(cls("Haarparfum", "Haarstyling", "Other Brand"))
         self.assertIsNone(cls("Eau de Parfum", "Parfum", "Jean&Len"))
 
+    def test_perfume_free_is_not_perfume(self):
+        self.assertEqual(cls("Handcreme konzentriert, parfumfrei, 50 ml", "Handcreme & Handmasken", "Neutrogena"),
+                         "body")
+
 
 class PairTest(unittest.TestCase):
     def p(self, pid, name, brand="L'ORÉAL PARiS ELVITAL", rating=4.5, reviews=100):

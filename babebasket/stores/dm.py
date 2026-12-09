@@ -22,6 +22,8 @@ DETAIL_URL = "https://products.dm.de/product/products/detail/DE/dan/{dan}"
 RATINGS_URL = "https://stars.services.dmtech.com/api/DE/v3/ratings/{ids}/summary"
 REVIEWS_URL = "https://stars.services.dmtech.com/api/DE/v3/reviews/{dan}"
 SITE = "https://www.dm.de"
+# Stock per dm store, as the product page's "Verfügbarkeit in einem dm-Markt prüfen" shows it (found 2026-12-09).
+STORE_STOCK_URL = "https://shopping.services.dmtech.com/availability/map/basic/DE/{dan}/{stores}"
 PAGE_SIZE = 200
 DELAY_SECONDS = 10.0  # dm answers 429 quickly; stay slow
 
@@ -177,3 +179,26 @@ def write_csv(rows, out) -> None:
     writer = csv.DictWriter(out, fieldnames=FIELDS, extrasaction="ignore")  # store-only extras (offers etc.) stay out of the CSV
     writer.writeheader()
     writer.writerows(rows)
+
+
+def in_store(dan: str, store_ids: list[str], fetch: Callable[[str], dict] = request_json) -> tuple[bool | None, str]:
+    """Can the owner buy it in one of these dm stores today? (True, '') / (False, why) / (None, error).
+
+    Owner 2026-12-09: products sold only online are never posted; the shop buys in Wiesbaden stores.
+    'Nicht verfügbar in dm-Märkten' = online only. 'Momentan nicht verfügbar' everywhere = out of stock today.
+    """
+    try:
+        data = fetch(STORE_STOCK_URL.format(dan=dan, stores=",".join(store_ids)))
+    except Exception as err:  # dm down or blocking: say so, the caller decides
+        return None, f"store stock unknown: {err}"
+    if not isinstance(data, dict):
+        return None, "store stock unknown: unexpected reply"
+    states = [v for v in data.values() if isinstance(v, dict)]
+    if any(v.get("icon") == "GREEN" for v in states):
+        return True, ""
+    texts = [str(v.get("text") or "") for v in states]
+    if any("dm-Märkten" in t for t in texts):
+        return False, "only sold online (not in dm stores)"
+    if any("Momentan nicht verfügbar" in t for t in texts):
+        return False, "out of stock in the shop's dm stores today"
+    return False, "no store stock information (" + " / ".join(texts)[:80] + ")"

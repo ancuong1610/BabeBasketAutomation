@@ -15,6 +15,8 @@ PRIOR_WEIGHT = 50
 DEFAULT_GROUPS = {"hair": {"per_day": 3}, "body": {"per_day": 2}, "extra": {"per_day": 1}}
 TRUSTED_BRAND_RATING = 4.4   # a brand whose rated products average this may get a new, unrated product picked
 TRUSTED_BRAND_MIN_PRODUCTS = 3
+VARIANT_FIELDS = ("store", "product_id", "gtin", "brand", "name", "price_eur", "unit_price", "rating",
+                  "review_count", "categories", "image_url", "product_url")
 
 
 def variant_key(product: dict) -> str:
@@ -22,6 +24,67 @@ def variant_key(product: dict) -> str:
     ('Lippenbalsam Lifter Glaze Oil Balm 001 …' and '… 010 …')."""
     words = re.findall(r"[^\W\d_]+", (product.get("name") or "").lower())[:3]
     return f"{(product.get('brand') or '').strip().lower()}|{' '.join(words)}"
+
+
+# What a product is, for "one per line": the same brand's shower gels in five scents, deos in five
+# variants or lotions in ten editions are one line (owner 2026-12-09: a new scent every day confuses buyers).
+# First match wins, so the specific types come before the generic ones.
+PRODUCT_TYPES = [
+    ("shower", r"dusch|shower"),   # first: "Duschgel & Shampoo" is a shower gel
+    ("shampoo", r"shampoo"),
+    ("conditioner", r"conditioner|spülung"),
+    ("hair mask", r"haarkur|haarmaske|hair ?food|\bkur\b"),
+    ("leave-in", r"leave-in|sprühkur|haarmilch"),
+    ("hair oil", r"haaröl|haarserum|haarspitzenfluid|hair oil"),
+    ("mousse", r"schaumfestiger|haar ?mousse|(?:locken|styling|volumen) ?mousse"),
+    ("heat protect", r"hitzeschutz"),
+    ("hair spray", r"haarspray|haarlack"),
+    ("styling", r"styling|haargel|haarwachs|stylinggel|haarpuder|haarparfum|\blocken"),
+    ("hand cream", catalog.HAND_CREAM.pattern),
+    ("foot", r"fuß"),
+    ("deo", r"deo|antitranspirant"),
+    ("scrub", r"peeling|scrub"),
+    ("bath", r"badesalz|badezusatz|schaumbad|ölbad|\bbad\b"),
+    ("body oil", r"körperöl|body ?oil|pflegeöl"),
+    ("body lotion", r"bodylotion|körpermilch|körperlotion|body ?milk|body ?lotion|body ?butter|körperbutter"),
+    ("face", r"gesicht|tagescreme|nachtcreme|serum|augen"),
+    ("cream", r"creme|cream|balm|balsam"),
+]
+PRODUCT_TYPES = [(kind, re.compile(pattern, re.I)) for kind, pattern in PRODUCT_TYPES]
+
+
+def product_type(product: dict) -> str:
+    name = product.get("name") or ""
+    for kind, rx in PRODUCT_TYPES:
+        if rx.search(name):
+            return kind
+    category = (product.get("categories") or "").split(";")[0].strip().lower()
+    return category or (re.findall(r"[^\W\d_]+", name.lower()) or [""])[0]
+
+
+def line_key(product: dict) -> str:
+    """Brand + product type: L'Oréal Men Expert's 'Duschgel Hydra Power' and 'Duschgel Barber Club' share it."""
+    brand = " ".join((product.get("brand") or "").replace("’", "'").lower().split())
+    return f"{brand}|{product_type(product)}"
+
+
+def recent_lines(conn: sqlite3.Connection, days: int) -> set[str]:
+    """Lines drafted in the last `days` days (a dropped ❌ draft does not count: another variant may go)."""
+    import datetime as dt
+    import json
+
+    cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).isoformat(timespec="seconds")
+    lines: set[str] = set()
+    for row in conn.execute("SELECT payload FROM drafts WHERE created_at >= ? AND status NOT IN ('rejected', 'expired')",
+                            (cutoff,)).fetchall():
+        try:
+            product = json.loads(row[0]).get("product") or {}
+        except (ValueError, AttributeError):
+            continue
+        lines.add(line_key(product))
+        if product.get("pair"):
+            lines.add(line_key(product["pair"]))
+    return lines
 
 
 def is_unrated(product: dict) -> bool:
@@ -65,6 +128,57 @@ def eligible(product: dict, cfg: dict) -> tuple[str | None, str]:
     return group, ""
 
 
+def with_store_stock(check: Callable[[dict], tuple[bool, str]], cfg: dict) -> Callable[[dict], tuple[bool, str]]:
+    """The safety check, then: can the owner buy it in her dm stores ([dm] stores)? Rossmann is not checked.
+
+    If dm cannot be asked (down, blocking) the product stays in: one outage must not empty the day."""
+    stores = (cfg.get("dm") or {}).get("stores") or []
+    if not stores:
+        return check
+    from babebasket.stores import dm
+
+    seen: dict[str, tuple[bool, str]] = {}
+
+    def checked(product: dict) -> tuple[bool, str]:
+        ok, reason = check(product)
+        if not ok or product.get("store") != "dm":
+            return ok, reason
+        dan = str(product.get("product_id"))
+        if dan not in seen:
+            stocked, why = dm.in_store(dan, stores)
+            if stocked is None:
+                print(f"! {why} for dm {dan}: kept", file=sys.stderr)
+                stocked, why = True, ""
+            seen[dan] = (stocked, why)
+        return seen[dan]
+    return checked
+
+
+def _size(product: dict) -> str:
+    from babebasket.llm import pack_size
+
+    return pack_size(product.get("name") or "")
+
+
+def variants_of(post: dict, pool: list[dict], max_total: int) -> list[dict]:
+    """Other versions of the same line to show in the same post (owner 2026-12-09): the same brand and type,
+    the same pack size and about the same price, e.g. Men Expert shower gels in other scents or a shampoo for
+    curly next to one for straight hair. Best rated first; the caller still checks each one."""
+    if max_total <= 1 or post.get("pair"):
+        return []
+    key, size, price = line_key(post), _size(post), post.get("price_eur") or 0
+    out = []
+    for item in pool:
+        if (item["store"], item["product_id"]) == (post["store"], post["product_id"]) or item["store"] != post["store"]:
+            continue
+        if line_key(item) != key or _size(item) != size or catalog.hair_kind(item) in ("shampoo", "conditioner"):
+            continue
+        if price and abs((item.get("price_eur") or 0) - price) > 0.25 * price:
+            continue
+        out.append(item)
+    return out
+
+
 def pick(conn: sqlite3.Connection, cfg: dict, limit: int | None = None,
          check: Callable[[dict], tuple[bool, str]] | None = None,
          only_group: str | None = None, today: list[dict] | None = None) -> list[dict]:
@@ -75,7 +189,7 @@ def pick(conn: sqlite3.Connection, cfg: dict, limit: int | None = None,
     """
     sc = cfg["shortlist"]
     groups = cfg.get("groups") or DEFAULT_GROUPS
-    check = check or catalog.make_safety_checker(conn)
+    check = with_store_stock(check or catalog.make_safety_checker(conn), cfg)
     skip = db.recently_drafted(conn, sc["repeat_after_days"])
 
     ranked: dict[str, list[dict]] = {g: [] for g in groups}
@@ -110,6 +224,8 @@ def pick(conn: sqlite3.Connection, cfg: dict, limit: int | None = None,
         s = score(item["rating"], item["review_count"], item["brand"], sc.get("preferred_brands", []))
         if not catalog.is_gift_set(item) and item["price_eur"] > sc.get("sweet_spot_eur", 10):
             s *= 0.75  # most customers are students: dearer products rank lower
+        if catalog.HAND_CREAM.search(item.get("name") or ""):
+            s *= sc.get("hand_cream_weight", 1.0)  # hand creams sell for a good price
         s *= with_coupon(item)
         item["score"], item["group"] = round(s, 4), group
         ranked[group].append(item)
@@ -121,11 +237,18 @@ def pick(conn: sqlite3.Connection, cfg: dict, limit: int | None = None,
     per_brand: dict[str, int] = {}
     used: set[tuple[str, str]] = set()   # products already in today's list, alone or as half of a pair
     variants: set[str] = set()           # one shade/scent per product per day
+    lines = recent_lines(conn, sc.get("line_repeat_days", 0)) if sc.get("line_repeat_days") else set()
+    per_type: dict[str, int] = {}        # owner 2026-12-09: not four mousses on one day
+    type_cap = sc.get("type_per_day") or 10**6
     for p in today or []:
         brand = (p.get("brand") or "").split()[0].lower() if p.get("brand") else ""
         per_brand[brand] = per_brand.get(brand, 0) + 1
         variants.add(variant_key(p))
         used.add((p.get("store"), p.get("product_id")))
+        used.update((v.get("store"), v.get("product_id")) for v in p.get("variants") or [])
+        for one in ([] if p.get("_rejected") else [p, *([p["pair"]] if p.get("pair") else [])]):
+            lines.add(line_key(one))
+            per_type[product_type(one)] = per_type.get(product_type(one), 0) + 1
         if p.get("pair"):
             used.add((p["pair"].get("store"), p["pair"].get("product_id")))
 
@@ -162,6 +285,10 @@ def pick(conn: sqlite3.Connection, cfg: dict, limit: int | None = None,
                 return
             if (item["store"], item["product_id"]) in used or variant_key(item) in variants:
                 continue
+            if line_key(item) in lines:  # one scent/edition of a brand's line, not a new one every day
+                continue
+            if per_type.get(product_type(item), 0) >= type_cap:  # one shampoo, one mousse... a day
+                continue
             brand = (item["brand"] or "").split()[0].lower()
             if per_brand.get(brand, 0) >= 2:  # variety: at most 2 per brand per day
                 continue
@@ -173,18 +300,45 @@ def pick(conn: sqlite3.Connection, cfg: dict, limit: int | None = None,
             if ok:
                 post, reason = with_partner(item)
                 ok = post is not None
+            if ok and post.get("pair") and (line_key(post["pair"]) in lines or line_key(post) in lines
+                                            or per_type.get(product_type(post["pair"]), 0) >= type_cap
+                                            or per_type.get(product_type(post), 0) >= type_cap):
+                ok, reason = False, "its pair's line or type is already used"
+
             if not ok:
                 print(f"skip {item['brand']} {item['name'][:40]}: {reason}", file=sys.stderr)
                 continue
             per_brand[brand] = per_brand.get(brand, 0) + 1
+            extra = []
+            for other in variants_of(post, pool, sc.get("variants_max", 1)):
+                if len(extra) >= sc.get("variants_max", 1) - 1:
+                    break
+                if (other["store"], other["product_id"]) in used:
+                    continue
+                try:
+                    fine, why = check(other)
+                except Exception as err:
+                    fine, why = False, str(err)
+                if fine:
+                    extra.append(other)
+                else:
+                    print(f"skip variant {other['name'][:40]}: {why}", file=sys.stderr)
+            if extra:
+                post = dict(post, variants=[{k: v.get(k) for k in VARIANT_FIELDS} for v in extra])
+                used.update((v["store"], v["product_id"]) for v in extra)
             out.append(post)
             used.add((post["store"], post["product_id"]))
             variants.add(variant_key(post))
+            lines.add(line_key(post))
+            per_type[product_type(post)] = per_type.get(product_type(post), 0) + 1
             if post.get("pair"):
+                lines.add(line_key(post["pair"]))
+                per_type[product_type(post["pair"])] = per_type.get(product_type(post["pair"]), 0) + 1
                 used.add((post["pair"]["store"], post["pair"]["product_id"]))
             taken += 1
 
     leftovers = sorted((i for items in ranked.values() for i in items), key=lambda x: x["score"], reverse=True)
+    pool = leftovers  # eligible products, best first: where the variants of a pick come from
     if only_group is not None:                    # refill after a ❌: same group first, else the best of the rest
         take(ranked.get(only_group, []), total)
         take(leftovers, total)

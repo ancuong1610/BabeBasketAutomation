@@ -155,3 +155,19 @@ class ChannelTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HandCreamBoostTest(unittest.TestCase):
+    """Owner 2026-12-09: hand creams sell for a good price, so they rank higher ([shortlist] hand_cream_weight)."""
+
+    def setUp(self):
+        self.conn = db.connect(":memory:")
+
+    def test_hand_cream_weight_lifts_hand_creams(self):
+        from tests.test_pipeline import SHOP, item, safe
+
+        db.upsert_products(self.conn, [item("lotion", "NIVEA", "Bodylotion A", "Bodylotion & Hautcreme", 4.8, 2000),
+                                       item("hand", "Kamill", "Handcreme Olive", "Handcreme & Handmasken", 4.7, 1800)])
+        self.assertEqual([p["product_id"] for p in shortlist.pick(self.conn, SHOP, check=safe)], ["lotion", "hand"])
+        boosted = {**SHOP, "shortlist": {**SHOP["shortlist"], "hand_cream_weight": 1.3}}
+        self.assertEqual([p["product_id"] for p in shortlist.pick(self.conn, boosted, check=safe)], ["hand", "lotion"])

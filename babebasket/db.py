@@ -109,13 +109,14 @@ def recently_drafted(conn: sqlite3.Connection, days: int) -> set[tuple[str, str]
     cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).isoformat(timespec="seconds")
     rows = conn.execute("SELECT store, product_id, payload FROM drafts WHERE created_at >= ?", (cutoff,)).fetchall()
     out = {(r["store"], r["product_id"]) for r in rows}
-    for r in rows:  # the conditioner of a shampoo + conditioner pair counts as drafted too
+    for r in rows:  # a pair's conditioner and a line's other variants count as drafted too
         try:
-            pair = (json.loads(r["payload"]).get("product") or {}).get("pair")
+            product = json.loads(r["payload"]).get("product") or {}
         except (ValueError, AttributeError):
-            pair = None
-        if pair:
-            out.add((pair.get("store", r["store"]), str(pair.get("product_id"))))
+            product = {}
+        for other in [product.get("pair") or {}, *(product.get("variants") or [])]:
+            if other:
+                out.add((other.get("store", r["store"]), str(other.get("product_id"))))
     return out
 
 

@@ -6,6 +6,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -233,7 +234,10 @@ def facebook_setup(page_name: str = "", graph_version: str = DEFAULT_GRAPH_VERSI
         pages = request_json(base + "me/accounts?" + urllib.parse.urlencode(
             {"fields": "id,name,access_token,tasks", "access_token": long_user}), retries=1).get("data") or []
     except Exception as err:
-        raise RuntimeError(f"Facebook setup failed ({type(err).__name__}: {str(err).split(':')[0][:80]})") from None
+        # Meta's own message says what is wrong (expired token, missing permission); the URL with tokens never shows.
+        meta_says = re.search(r'"message":\s*"([^"]{1,200})"', str(err))
+        reason = meta_says.group(1) if meta_says else f"{type(err).__name__}: {str(err).split(':')[0][:80]}"
+        raise RuntimeError(f"Facebook setup failed ({reason})") from None
     if not pages:
         raise RuntimeError("the token sees no Facebook Page: pick the Page when you click Generate Access Token")
     wanted = [p for p in pages if page_name.lower() in (p.get("name") or "").lower()] if page_name else pages

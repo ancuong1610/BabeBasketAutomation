@@ -146,9 +146,31 @@ def make_draft(product: dict, cfg: dict) -> dict:
     quote = pricing.quote(price, product["store"], cfg, None if coupon.get("in_price") else coupon.get("percent"),
                           weight_g=weight)
     quote["weight_estimated"] = True
-    draft = llm.draft_post(product, detail, reviews, cfg, pair=pair, pair_detail=pair_detail)
+    variant_details = []
+    for variant in product.get("variants") or []:  # other scents / hair types of the line, one post
+        variant_details.append(variant_detail(variant))
+    variants = list(zip(product.get("variants") or [], variant_details))
+    draft = llm.draft_post(product, detail, reviews, cfg, pair=pair, pair_detail=pair_detail, variants=variants or None)
     warnings = llm.warnings(draft, had_reviews=bool(reviews))
-    return {"product": product, "detail": detail, "quote": quote, "draft": draft, "warnings": warnings}
+    out = {"product": product, "detail": detail, "quote": quote, "draft": draft, "warnings": warnings}
+    if variant_details:
+        out["variant_details"] = variant_details
+    return out
+
+
+def variant_detail(variant: dict) -> dict:
+    """Shop text and the big packshot of one variant; {} if the shop cannot be asked (the draft still goes)."""
+    if variant.get("store") != "dm":
+        return {}
+    try:
+        time.sleep(1)
+        detail = dm.fetch_detail(variant["product_id"])
+    except Exception as err:
+        print(f"! detail for variant {variant.get('product_id')}: {err}", file=sys.stderr)
+        return {}
+    if detail.get("images"):
+        variant["image_url"] = detail["images"][0]
+    return detail
 
 
 def fetch_bytes(url: str) -> bytes:
@@ -167,6 +189,8 @@ def photo_plan(payload: dict, cfg: dict) -> dict:
     product = payload["product"]
     if product.get("pair"):
         return {"rule": "pair", "kinds": [], "max_photos": 1}
+    if product.get("variants"):  # the other pages are the variants' own images
+        return {"rule": "variants", "kinds": [], "max_photos": 1}
     categories = set((product.get("categories") or "").split("; "))
     llm_kind = ((payload.get("draft") or {}).get("labels") or {}).get("kind")
     for rule in cfg.get("photos", {}).get("rule", []):
@@ -312,8 +336,9 @@ def build_image(payload: dict, out, cfg: dict, fetch_bytes=fetch_bytes, gen=None
     if ai and describe:  # e.g. "opaque iridescent pink bottle": stops the model inventing clear plastic
         facts = payload.get("packaging_facts") or describe(packshot, cfg)
         payload["packaging_facts"] = facts
+    scent = scene.scent_props(product, payload.get("detail")) if ai and style == "k1" else []
     extra = {k: v for k, v in (("feedback", feedback), ("previous", previous), ("facts", facts),
-                               ("evidence", evidence)) if v}
+                               ("evidence", evidence), ("scent", scent)) if v}
     generated = gen(packshot, product, cfg, style=style, **extra) if ai else None
     payload.pop("fidelity", None)
     if generated:
@@ -404,7 +429,8 @@ def cmd_refill(cfg: dict, conn) -> list[int]:
     short = {g: rules.get("per_day", 0) - sum(1 for p in live if p["product"].get("group") == g)
              for g, rules in groups.items()}
     order = [g for g, n in sorted(short.items(), key=lambda kv: -kv[1]) for _ in range(max(0, n))]
-    today = [p["product"] for p in payloads]   # rejected ones too: never offered again today
+    # Rejected ones too: never offered again today (but their line and type stay free for a replacement).
+    today = [dict(p["product"], _rejected=r["status"] == "rejected") for r, p in zip(rows, payloads)]
     new_ids = []
     while missing > 0:
         group = order.pop(0) if order else ""
@@ -989,6 +1015,8 @@ def photo_candidates(payload: dict) -> list[dict]:
     product = payload["product"]
     packshot = product.get("source_original") or product.get("image_url")
     candidates = [{"url": packshot, "type": "packshot", "source": "packshot"}] if packshot else []
+    # A line's version pages come right after the packshot: the 9-photo cap must never cut them off.
+    candidates.extend({"url": url, "type": "owner", "source": "owner"} for url in payload.get("variant_pages") or [])
     gallery = payload.get("photo_gallery")
     if gallery is None:  # a draft planned before pickers were introduced
         gallery = [{"url": scene.small_jpg(url, 1200), "type": "other"} for url in product.get("gallery") or []]
@@ -1065,6 +1093,26 @@ def upload_image_card(cfg: dict, conn, row, payload: dict, path: str, notes: lis
     return message_id
 
 
+def make_variant_pages(cfg: dict, payload: dict, draft_id: int, ai: bool) -> list[str]:
+    """One image per other variant of the line (owner 2026-12-09): a 🎨 flat lay with props from its own scent,
+    no text. Made once per draft; an edit (✏️) only remakes the first page. A failed AI image falls back to the
+    plain background, a failed photo download leaves that variant out."""
+    pages = []
+    details = payload.get("variant_details") or []
+    for i, variant in enumerate(payload["product"].get("variants") or [], start=1):
+        page = {"product": dict(variant, mood_seed=payload["product"].get("product_id")),
+                "detail": details[i - 1] if i <= len(details) else {},
+                "draft": payload.get("draft") or {}, "style": "k1"}
+        try:
+            path = build_image(page, DATA / "images" / f"draft-{draft_id}-variant{i}.jpg", cfg, ai=ai)
+        except Exception as err:
+            print(f"! variant page {i} for draft #{draft_id}: {err}", file=sys.stderr)
+            path = None
+        if path:
+            pages.append(Path(path).resolve().as_uri())
+    return pages
+
+
 def send_image_card(cfg: dict, conn, row, payload: dict, ai: bool, note: str = "", feedback: str = "",
                     text: str = "") -> None:
     """Make the post image (AI if allowed, else plain) and send it to Discord for approval.
@@ -1125,6 +1173,14 @@ def send_image_card(cfg: dict, conn, row, payload: dict, ai: bool, note: str = "
             notes.insert(0, f"✏️ {'Edited' if previous else 'New image'} with your note: “{feedback[:300]}”")
     if path is None:  # photo download failed: nothing was paid for; stay put and retry on the next check
         raise RuntimeError("product photo download failed; will retry")
+    if payload["product"].get("variants") and not payload.get("variant_pages"):
+        pages = make_variant_pages(cfg, payload, draft_id, ai=use_ai)
+        usage.flush(conn, draft_id)
+        if pages:  # none made (downloads failed): tried again with the next image
+            payload["variant_pages"] = pages
+            payload["supporting"] = pages + [u for u in payload.get("supporting") or [] if u not in pages]
+            notes.append(f"🎨 {len(pages)} trang cho các phiên bản khác (flat lay theo mùi, không chữ).")
+            db.set_payload(conn, draft_id, payload)
     if not unposted.get("path") or unposted.get("path") != path:
         payload["image_versions"] = version
         if use_ai:

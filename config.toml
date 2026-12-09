@@ -27,6 +27,11 @@ dm = ["Sonnenpflege", "Gesichtspflege", "Hautbild", "Wohlbefinden & Stärkung", 
 # To bring lip make-up back: drop that rule, add [groups.makeup] with per_day = 1 and dm = ["Lippen Make-up"],
 # and per_day = 11 below.
 
+[dm]
+# Only products the owner can buy in these dm stores are posted (owner 2026-12-09: no online-only products).
+# Wiesbaden 65183: Langgasse 19 and Neugasse 15-19 (store ids from dm's store finder). [] = no check.
+stores = ["D13J", "D43A"]
+
 [rossmann]
 # Category page URLs on rossmann.de (no query string). Fill in after running the probe:
 #   python3 -m babebasket.stores.rossmann probe
@@ -47,12 +52,16 @@ refill_max_per_day = 10  # every ❌ today gets a replacement draft (same group 
 min_rating = 4.0         # hair and body: 3.9★ and below is never sold; [groups.extra] is stricter
 min_reviews = 10         # few reviews rank lower anyway (score weighs the number of reviews)
 coupon_weight = 2.0      # a valid coupon for a product/brand boosts it: 20 % -> score x1.4 (see #coupons)
-new_per_day = 1          # "gacha" pick: a new product with no rating yet, from a brand whose
+new_per_day = 0          # owner 2026-12-09: only products with reviews. Was 1: "gacha" pick: a new product with no rating yet, from a brand whose
                          # other products average 4.4★ or more; the card marks it 🆕
+hand_cream_weight = 1.3  # hand creams sell for a good price: score x1.3 (x1.5 would push out lotion and deo)
 sweet_spot_eur = 10      # students' budget: dearer products rank lower
 max_price_eur = 20       # above this a product is skipped ...
 max_price_gift_set_eur = 40   # ... except gift sets
 repeat_after_days = 45   # don't redraft a product sooner than this
+type_per_day = 1         # one shampoo, one mousse, one hand cream... per day (several of one kind confuse buyers)
+variants_max = 4         # one post shows up to 4 versions of a line (scents, hair types), one image each
+line_repeat_days = 30    # one product per brand + type (Men Expert shower gels, NIVEA lotions...) in this many days
 # Brands the shop already sells get a small boost.
 preferred_brands = ["Balea", "Garnier", "L'ORÉAL", "Elvital", "NIVEA", "Dove", "Doppelherz", "ISANA", "Jean&Len", "Tesori d'Oriente", "KIKO"]
 
@@ -139,7 +148,7 @@ backend = "gemini_web"    # needs `check` in the GUI session (LaunchAgent), neve
 
 [image.gemini_web]
 ratio = "3:4"            # Gemini has no 4:5; postimage crops 3:4 to 1080x1350
-timeout = 180            # seconds to wait for Gemini's image
+timeout = 300            # seconds to wait for Gemini's image (180 timed out twice on 2026-12-09)
 daily_cap = 30           # Gemini images per day, across runs (~/.babebasket/gemini-daily-count.json)
 min_gap = 5              # random pause between images, seconds
 max_gap = 10

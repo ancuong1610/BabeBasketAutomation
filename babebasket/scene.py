@@ -87,8 +87,7 @@ Scene: a styled top-down flat lay shot CLOSE UP, camera low above the product so
 BIG and clearly the hero of the photo. The product lies on a smooth seamless surface, rotated diagonally \
 about 30 degrees. The background is a soft pastel colour taken from the product's own packaging \
 (for example light blue for a blue label, blush pink for a pink one, deep navy for a navy tin). \
-A few small props that fit the product and match its colours: water droplets, a corner of a soft \
-folded towel, two or three petals. Soft diffused daylight from the upper left, gentle natural shadow, \
+{props} Soft diffused daylight from the upper left, gentle natural shadow, \
 realistic high-end product photography, slightly saturated colours.
 
 Hard rules:
@@ -97,9 +96,118 @@ Hard rules:
 - SIZE: the product is large. It fills about 60-70% of the image width (a tall bottle or tube instead \
 fills about 70-80% of the image height). A small product far away on a big empty background is wrong.
 - Put the product exactly in the CENTRE of the image, horizontally and vertically. \
-Props are few and small, only at the left and right edges, partly cut off by the frame.
+{props_rule}
 - No hands, no people.
 {no_added_text}"""
+
+# Owner 2026-12-09: the flat lay shows what the product smells of (orange cream -> oranges, orchid -> orchids,
+# cookie scent -> cookies) instead of random petals.
+# 2026-12-10: lemon slices in all four corners looked staged and "very AI"; and every old flat lay was the same
+# recipe (towel left, petals right, droplets). So each product gets its own set-up, picked from its id: the same
+# product always looks the same (edits, the pages of one post), different products look different.
+K1_SETUPS = [
+    "a corner of a soft folded linen towel at one edge and a few water droplets",
+    "soft dappled sunlight with leaf shadows falling across the surface from one side",
+    "a small matte ceramic dish beside the product, partly out of frame",
+    "a loosely draped piece of silk in a matching tone, under one end of the product",
+    "a textured handmade-paper surface and one small sprig of dried flowers near one edge",
+    "a glass of water partly out of frame at one side, its soft light caustics on the surface",
+    "two or three smooth natural pebbles grouped together at one side",
+    "a soft window-light shadow across one side of the surface and a few water droplets",
+]
+K1_SPOTS = ["near the top edge", "near the bottom edge", "on the left side", "on the right side",
+            "in one top corner", "in one bottom corner"]
+K1_PROPS = ("Set: {setup}. Keep it simple, real and quiet, like a stylist's editorial photo, most of the background "
+            "left empty, in soft colours that go with the packaging.{scent}")
+K1_SCENT = (" Also add two or three small hints of what the product smells of (from the shop's description): "
+            "{items}, e.g. one slice, a few petals or pieces, never whole piles, placed {spot}.")
+K1_PROPS_RULE = ("Place things casually and ASYMMETRICALLY: different sizes and distances, some partly cut off by "
+                 "the frame. NOT one in every corner, NOT mirrored, NOT a frame or pattern around the product. "
+                 "Props are small, never cover or touch the label and never compete with the product.")
+
+
+def k1_props(product: dict, scent: list[str] | None = None) -> str:
+    """The flat lay's props for this product: its own set-up and, if the shop names a scent, a hint of it."""
+    import zlib
+
+    key = str(product.get("mood_seed") or product.get("product_id") or product.get("name") or "")
+    n = zlib.crc32(key.encode())
+    setup = K1_SETUPS[n % len(K1_SETUPS)]
+    spot = K1_SPOTS[(n // len(K1_SETUPS)) % len(K1_SPOTS)]
+    hint = K1_SCENT.format(items=", ".join(scent), spot=spot) if scent else ""
+    return K1_PROPS.format(setup=setup, scent=hint)
+
+
+# (pattern, prop). Checked on the product name first, then the shop text. First match per prop wins.
+SCENT_PROPS = [
+    (r"granatapfel|pomegranate", "pomegranate halves and seeds"),
+    (r"zitrone(?!nsäure)|lemon|limette|\blime", "fresh lemon and lime slices"),
+    (r"orange(?!nhaut)|mandarin|zitrus|citrus|clementine|grapefruit|yuzu", "fresh orange and mandarin slices"),
+    (r"erdbeer|strawberr", "fresh strawberries"),
+    (r"himbeer|raspberr", "fresh raspberries"),
+    (r"heidelbeer|blaubeer|blueberr|cranberr|\bbeeren?\b|\bberry\b|\bberries\b", "mixed fresh berries"),
+    (r"kirschblüte|cherry blossom|sakura", "cherry blossom branches"),
+    (r"kirsche(?!nblüte)|cherry(?! ?blossom)", "fresh cherries"),
+    (r"pfirsich|peach|aprikose|apricot", "peach and apricot halves"),
+    (r"mango|maracuja|passionsfrucht|passion ?fruit|ananas|pineapple|papaya", "tropical fruit slices (mango, passion fruit)"),
+    (r"wassermelone|watermelon", "watermelon slices"),
+    (r"kokos|coconut", "coconut halves"),
+    (r"(?<!granat)apfel|\bapple", "apple slices"),
+    (r"litschi|lychee", "lychees"),
+    (r"feige|\bfig\b", "fresh figs"),
+    (r"vanill", "vanilla pods and vanilla flowers"),
+    (r"schoko|chocolate|kakao|cocoa", "chocolate pieces and cocoa beans"),
+    (r"cookie|keks|kuchen|\bcake|cupcake|macaron|zuckerwatte|cotton candy|candy|bonbon|karamell|caramel|toffee|"
+     r"marshmallow|praline|dessert", "cookies, macarons and sweets"),
+    (r"honig(?!melone)|honey(?! ?melon)", "a piece of honeycomb and a honey dipper"),
+    (r"mandel|almond", "almonds"),
+    (r"pistazie|pistachio", "pistachios"),
+    (r"zimt|cinnamon", "cinnamon sticks"),
+    (r"kaffee|coffee", "coffee beans"),
+    (r"\brosen?\b|wildrose|rosenduft|rosenblüte|rosenöl|\broses?\b", "roses and rose petals"),
+    (r"orchidee|orchid", "orchid flowers"),
+    (r"lavendel|lavender", "lavender sprigs"),
+    (r"jasmin", "jasmine flowers"),
+    (r"pfingstrose|peony|peonies", "peonies"),
+    (r"lotus", "lotus flowers"),
+    (r"magnolie|magnolia", "magnolia flowers"),
+    (r"kamille|chamomile", "chamomile flowers"),
+    (r"calendula|ringelblume", "calendula flowers"),
+    (r"hibiskus|hibiscus", "hibiscus flowers"),
+    (r"aloe", "fresh aloe vera leaves"),
+    (r"gurke|cucumber", "cucumber slices"),
+    (r"minze|\bmint|menthol", "fresh mint leaves"),
+    (r"grüne[rnm]? tee|green tea|matcha", "green tea leaves"),
+    (r"rosmarin|rosemary", "rosemary sprigs"),
+    (r"ingwer|ginger", "fresh ginger root"),
+    (r"eukalyptus|eucalyptus", "eucalyptus branches"),
+    (r"sanddorn|sea buckthorn", "sea buckthorn berries"),
+    (r"\boliven?\b|olive", "olives and an olive branch"),
+    (r"avocado", "avocado halves"),
+    (r"hafer|\boats?\b", "oats"),
+]
+SCENT_PROPS = [(re.compile(pattern, re.I), prop) for pattern, prop in SCENT_PROPS]
+MAX_SCENT_PROPS = 3
+
+
+def scent_props(product: dict, detail: dict | None = None) -> list[str]:
+    """Things to show next to the product in the flat lay: what its name and shop text say it smells of / holds.
+
+    'Handcreme Orange & Vanille' -> ['fresh orange and mandarin slices', 'vanilla pods and vanilla flowers'].
+    The name counts first; at most MAX_SCENT_PROPS. [] when nothing is named (the plain props are used then)."""
+    detail = detail or {}
+    pair = product.get("pair") or {}
+    texts = [f"{product.get('name') or ''} {pair.get('name') or ''}",
+             " ".join(detail.get("features") or []), " ".join(detail.get("claims") or []),
+             detail.get("description") or ""]
+    found: list[str] = []
+    for text in texts:
+        hits = sorted((m.start(), prop) for rx, prop in SCENT_PROPS if (m := rx.search(text)))
+        for _, prop in hits:
+            if prop not in found:
+                found.append(prop)
+    return found[:MAX_SCENT_PROPS]
+
 
 PAIR_SCENE_NOTE_K1 = (
     "\n\nThe attached image shows TWO products: a shampoo and its matching conditioner, sold as a set. "
@@ -327,6 +435,7 @@ def generate(
     *,
     style: str | None = None,
     evidence: bytes | None = None,
+    scent: list[str] | None = None,
 ) -> bytes | None:
     image_cfg = cfg.get("image", {})
     if not image_cfg.get("enabled", True):
@@ -354,7 +463,9 @@ def generate(
         prompt, pair_note = STYLE_PROMPTS[style]
         size = size_hint(product.get("name", "")) if style in ("k0", "k3") and not pair else ""
         subject = "both closed bottles" if pair else "the product"
+        props = k1_props(product, scent)
         text = prompt.format(product=product_name, size=size, packaging_rules=PACKAGING_RULES,
+                             props=props, props_rule=K1_PROPS_RULE,
                              no_added_text=NO_ADDED_TEXT, contents_rule=contents_rule,
                              texture_scene=f" Show only {subject} with no swatch." if not evidence else "")
         if pair:

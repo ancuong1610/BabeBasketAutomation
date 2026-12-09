@@ -150,6 +150,12 @@ def build_card(draft_id: int, product: dict, quote: dict, draft: dict, warnings:
     if pair:
         fields[1]["name"] = "Shelf price (gội + xả)"
         fields[2]["name"] = "Rating gội"
+    variants = product.get("variants") or []
+    if variants:  # other versions of the line, one image each in the post
+        lines = [f"• [{(v.get('name') or '')[:70]}]({v.get('product_url')}) · €{v.get('price_eur') or 0:.2f} · "
+                 f"{rating_text(v)}" if v.get("product_url") else f"• {(v.get('name') or '')[:70]}" for v in variants]
+        fields.append({"name": f"🎨 Cùng dòng, đăng chung bài ({len(variants) + 1} phiên bản, mỗi bản một ảnh)",
+                       "value": "\n".join(lines)[:1024], "inline": False})
     info = product_info(draft, product)
     if info:
         fields.append({"name": "💬 Bình luận dưới bài (Threads, Facebook)", "value": info[:1024], "inline": False})

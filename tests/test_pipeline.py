@@ -88,13 +88,51 @@ class ShortlistTest(unittest.TestCase):
         cfg = {**CFG, "groups": {"hair": {"per_day": 3}}}
         db.upsert_products(self.conn, [
             item("1", "Balea", "Haarkur A", SHAMPOO, 4.8, 2000),
-            item("2", "Balea", "Haarkur B", SHAMPOO, 4.7, 1500),
-            item("3", "Balea", "Haarkur C", SHAMPOO, 4.7, 1400),   # third Balea: dropped for variety
-            item("4", "Garnier", "Haarkur D", SHAMPOO, 4.5, 800),
+            item("2", "Balea", "Haaröl B", SHAMPOO, 4.7, 1500),
+            item("3", "Balea", "Leave-In C", SHAMPOO, 4.7, 1400),   # third Balea: dropped for variety
+            item("4", "Garnier", "Schaumfestiger D", SHAMPOO, 4.5, 800),
             item("5", "Nivea", "Haarkur E", SHAMPOO, 4.9, 10),     # too few reviews
             item("6", "Dove", "Haarkur F", SHAMPOO, 3.9, 900),     # rating too low
         ])
         self.assertEqual(self.pick(cfg), ["1", "2", "4"])
+
+    def test_one_product_per_line_and_per_type(self):
+        """Owner 2026-12-09: Men Expert shower gels in a new scent every day, or four mousses a day, confuse buyers."""
+        cfg = {**CFG, "groups": {"body": {"per_day": 3}, "hair": {"per_day": 3}},
+               "shortlist": {**CFG["shortlist"], "per_day": 6, "type_per_day": 1, "line_repeat_days": 30}}
+        db.upsert_products(self.conn, [
+            item("d1", "MEN EXPERT", "Duschgel Hydra Power", "Duschgel", 4.8, 2000),
+            item("d2", "MEN EXPERT", "Duschgel Barber Club", "Duschgel", 4.8, 1900),   # same line: not today
+            item("o1", "MEN EXPERT", "Deo Roll-on Invincible", "Deo", 4.7, 1800),
+            item("o2", "Rexona", "Deo Roll-on Clean", "Deo", 4.7, 1700),               # a second deo: not today
+            item("m1", "Taft", "Schaumfestiger Power", "Haarstyling", 4.8, 900),
+            item("m2", "got2b", "Schaumfestiger Locken", "Haarstyling", 4.8, 800),     # a second mousse: not today
+            item("l1", "NIVEA", "Bodylotion Rose", "Bodylotion & Hautcreme", 4.6, 700),
+        ])
+        self.assertEqual(sorted(self.pick(cfg)), ["d1", "l1", "m1", "o1"])
+
+    def test_one_shampoo_pair_a_day(self):
+        cfg = {**CFG, "groups": {"hair": {"per_day": 3}},
+               "shortlist": {**CFG["shortlist"], "type_per_day": 1, "line_repeat_days": 30}}
+        db.upsert_products(self.conn, [
+            item("s1", "Gliss", "Shampoo Total Repair", SHAMPOO, 4.8, 2000),
+            item("c1", "Gliss", "Spülung Total Repair", "Conditioner", 4.8, 1900),
+            item("s2", "Pantene", "Shampoo Repair", SHAMPOO, 4.7, 1500),
+            item("c2", "Pantene", "Spülung Repair", "Conditioner", 4.7, 1400),
+        ])
+        picks = shortlist.pick(self.conn, cfg, check=safe)
+        self.assertEqual([(p["product_id"], p.get("pair", {}).get("product_id")) for p in picks], [("s1", "c1")])
+
+    def test_a_line_drafted_recently_waits(self):
+        cfg = {**CFG, "groups": {"body": {"per_day": 3}},
+               "shortlist": {**CFG["shortlist"], "line_repeat_days": 30}}
+        db.upsert_products(self.conn, [item("d1", "MEN EXPERT", "Duschgel Hydra Power", "Duschgel", 4.8, 2000),
+                                       item("d2", "MEN EXPERT", "Duschgel Barber Club", "Duschgel", 4.8, 1900),
+                                       item("l1", "NIVEA", "Bodylotion Rose", "Bodylotion & Hautcreme", 4.6, 700)])
+        draft = db.add_draft(self.conn, "dm", "d1", {"product": {"brand": "MEN EXPERT", "name": "Duschgel Hydra Power"}})
+        self.assertEqual(self.pick(cfg), ["l1"])
+        db.set_status(self.conn, draft, "rejected")   # a dropped scent does not block the others
+        self.assertEqual(self.pick(cfg), ["d2", "l1"])
 
     def test_skips_recently_drafted(self):
         db.upsert_products(self.conn, [item("1", "Balea", "Haarkur", SHAMPOO), item("2", "Garnier", "Haarkur", SHAMPOO)])
@@ -713,6 +751,18 @@ class BuildImageTest(unittest.TestCase):
         render.assert_not_called()
         clean.assert_called_once()
 
+    def test_build_image_passes_the_scent_for_k1_only(self):
+        from babebasket import cli
+
+        product = dict(IMAGE_PAYLOAD["product"], name="Handcreme Orchidee, 75 ml")
+        detail = {"description": "Mit dem zarten Duft von Vanille."}
+        cli.build_image(dict(IMAGE_PAYLOAD, product=product, detail=detail, style="k1"), self.out, {},
+                        fetch_bytes=lambda url: _png(), gen=self._gen(None))
+        self.assertEqual(self.gen_kwargs["scent"], ["orchid flowers", "vanilla pods and vanilla flowers"])
+        cli.build_image(dict(IMAGE_PAYLOAD, product=product, detail=detail), self.out, {},
+                        fetch_bytes=lambda url: _png(), gen=self._gen(None))
+        self.assertNotIn("scent", self.gen_kwargs)
+
     def test_build_image_fallback_when_scene_none(self):
         from babebasket import cli, postimage
 
@@ -950,3 +1000,26 @@ class RossmannNameSizeTest(unittest.TestCase):
     def test_size_added_when_missing(self):
         page = _rossmann_category_page([_tile("111", name="Plex Maske", size="125 ml")], ["111"])
         self.assertEqual(rossmann.parse_page(page)[0]["name"], "Plex Maske, 125 ml")
+
+
+class ScentPropsTest(unittest.TestCase):
+    def test_props_follow_the_name_then_the_shop_text(self):
+        from babebasket.scene import scent_props
+
+        self.assertEqual(scent_props({"name": "Handcreme Orange & Vanille, 75 ml"}),
+                         ["fresh orange and mandarin slices", "vanilla pods and vanilla flowers"])
+        self.assertEqual(scent_props({"name": "Handcreme Cookie Dough"}), ["cookies, macarons and sweets"])
+        self.assertEqual(scent_props({"name": "Handcreme Granatapfel"}), ["pomegranate halves and seeds"])
+        self.assertEqual(scent_props({"name": "Handcreme Rosemary & Ginger"}),
+                         ["rosemary sprigs", "fresh ginger root"])
+        self.assertEqual(scent_props({"name": "Bodylotion straffend"},
+                                     {"description": "Der fruchtige Zitrusduft belebt."}),
+                         ["fresh orange and mandarin slices"])
+
+    def test_nothing_named_means_no_props_and_at_most_three(self):
+        from babebasket.scene import MAX_SCENT_PROPS, scent_props
+
+        self.assertEqual(scent_props({"name": "Shampoo Seidenglanz, 300 ml"}), [])
+        many = scent_props({"name": "Erdbeer Kiwi"}, {"description": "Kokos, Vanille, Honig, Mandel, Zimt"})
+        self.assertEqual(len(many), MAX_SCENT_PROPS)
+        self.assertEqual(many[0], "fresh strawberries")

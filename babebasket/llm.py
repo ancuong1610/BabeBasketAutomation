@@ -139,6 +139,13 @@ PAIR_NOTE = (
     "Caption và nhãn ảnh nói về cả bộ gội + xả, không chỉ một chai."
 )
 
+VARIANTS_NOTE = (
+    "\nĐây là MỘT DÒNG sản phẩm có {n} phiên bản (mùi, loại tóc hoặc loại da khác nhau), cùng giá, đăng chung "
+    "MỘT bài; ảnh: mỗi phiên bản một trang. Caption giới thiệu cả dòng, rồi kể ngắn từng phiên bản và điểm khác "
+    "nhau của nó (mùi gì, cho tóc/da nào), mỗi phiên bản vài chữ, chỉ theo thông tin shop ở trên, không bịa mùi. "
+    "Caption vẫn phải ngắn như thường lệ. Nhãn ảnh nói về cả dòng, không chỉ một phiên bản."
+)
+
 SUPPLEMENT_NOTE = (
     "\nĐây là thực phẩm chức năng: chỉ dùng công dụng nhà sản xuất công bố ở trên, "
     "không hứa hẹn tác dụng điều trị."
@@ -166,10 +173,17 @@ def _product_info(product: dict, detail: dict) -> dict:
 
 
 def build_messages(product: dict, detail: dict, reviews: list[dict],
-                   pair: dict | None = None, pair_detail: dict | None = None) -> list[dict]:
+                   pair: dict | None = None, pair_detail: dict | None = None,
+                   variants: list[tuple[dict, dict]] | None = None) -> list[dict]:
     info = _product_info(product, detail)
     if pair:
         info = {"bộ đôi bán theo cặp": [info, _product_info(pair, pair_detail or {})]}
+    if variants:
+        others = [_product_info(v, d or {}) for v, d in variants]
+        for o in others:  # several products in one prompt: keep each one short
+            o["description"] = o["description"][:500]
+            o.pop("usage", None)
+        info = {"một dòng, các phiên bản đăng chung một bài": [info, *others]}
     review_lines = [
         f"- {r['rating']}★ {r['title']}: {r['text'][:500]} ({r['reviewer']})"
         for r in reviews
@@ -178,6 +192,8 @@ def build_messages(product: dict, detail: dict, reviews: list[dict],
     extra = SUPPLEMENT_NOTE if is_supplement(detail, product) else ""
     if pair:
         extra += PAIR_NOTE
+    if variants:
+        extra += VARIANTS_NOTE.format(n=len(variants) + 1)
     if not review_lines:
         rated = product.get("review_count") and product.get("rating") is not None
         extra += NO_REVIEWS_NOTE.replace(
@@ -316,6 +332,10 @@ def product_info(draft: dict, product: dict) -> str:
     lines += [f"• {p}" for p in labels["points"]]
     if labels["subtitle"]:
         lines.append(f"• {labels['subtitle']}")
+    versions = [product, *(product.get("variants") or [])] if product.get("variants") else []
+    if versions:
+        lines.append("Các phiên bản:")
+        lines += [f"• {v.get('name') or ''}" for v in versions]
     return "\n".join(line for line in lines if line and line.strip())[:INFO_MAX]
 
 
@@ -343,9 +363,10 @@ def warnings(draft: dict, had_reviews: bool = True) -> list[str]:
 
 
 def draft_post(product: dict, detail: dict, reviews: list[dict], cfg: dict, attempts: int = 3,
-               pair: dict | None = None, pair_detail: dict | None = None) -> dict:
+               pair: dict | None = None, pair_detail: dict | None = None,
+               variants: list[tuple[dict, dict]] | None = None) -> dict:
     llm = cfg["llm"]
-    messages = build_messages(product, detail, reviews, pair=pair, pair_detail=pair_detail)
+    messages = build_messages(product, detail, reviews, pair=pair, pair_detail=pair_detail, variants=variants)
     last_problems: list[str] = []
     for _ in range(attempts):
         reply = request_json(
