@@ -19,6 +19,7 @@ from babebasket import db
 
 PREFIX = "bb"
 CAPTION, IMAGE = "cap", "img"
+ASK = "ask"   # the "🔎 Yêu cầu sản phẩm" post (babebasket/wishes.py)
 
 # Same choices as the reactions (babebasket.discord): number = caption, k* = image style.
 CAPTION_EMOJI = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣"]
@@ -149,6 +150,9 @@ def _redraw(st: dict) -> list[dict]:
                             has_text=opts.get("has_text", True))
 
 
+WISH_FORM = ("🔎 Yêu cầu sản phẩm", "Hãng, loại, mùi hoặc link dm / Rossmann",
+             "vd: kem tay vani · Gliss · dầu gội tóc xoăn")
+
 NOTE_FORMS = {
     "edit": ("✏️ Sửa ảnh AI", "Muốn sửa gì?", "vd: sản phẩm to hơn, nền sáng hơn"),
     "text": ("🔤 Đổi chữ trên ảnh (miễn phí)", "Dòng 1 tiêu đề, các dòng sau là ý",
@@ -184,6 +188,8 @@ def handle(conn, interaction: dict, owners: list[str]) -> dict:
     if len(parts) != 5 or parts[0] != PREFIX:
         return _only_you("Nút này không còn dùng được.")
     _, kind, draft_id, action, value = parts
+    if kind == ASK:
+        return _wish_tap(conn, int(draft_id), action, value, data)
     if action == "note":  # pop-up sent
         note_kind, message_id = value.split(":", 1)
         st = state(conn, message_id)
@@ -220,6 +226,36 @@ def handle(conn, interaction: dict, owners: list[str]) -> dict:
         return _only_you("Nút này không còn dùng được.")
     _save(conn, message_id, st)
     return {"type": 7, "data": {"components": _redraw(st)}}  # 7 = update the card in place
+
+
+def _wish_tap(conn, wish_id: int, action: str, value: str, data: dict) -> dict:
+    """The wish post: "open" -> the pop-up, "wish" -> pop-up sent, "pick" -> one of the offered products."""
+    from babebasket import wishes
+
+    if action == "open":
+        title, label, example = WISH_FORM
+        return {"type": 9, "data": {
+            "custom_id": _id(ASK, 0, "wish"), "title": title,
+            "components": [{"type": 1, "components": [{
+                "type": 4, "custom_id": "text", "label": label, "style": 2, "required": True,
+                "max_length": NOTE_MAX, "placeholder": example}]}]}}
+    if action == "wish":
+        text = _modal_text(data)
+        if not text:
+            return _only_you("Chưa có nội dung.")
+        wishes.record(conn, text)
+        return _only_you(f"Đã nhận: «{text[:100]}». ⏳ Khoảng 1 phút nữa các lựa chọn sẽ hiện trong bài này.")
+    if action == "pick":
+        row = wishes.get(conn, wish_id)
+        n = len(json.loads((row["options"] if row else None) or "[]"))
+        index = int(value or 0)
+        if not row or row["status"] != "offered" or not wishes.choose(conn, wish_id, index):
+            row = wishes.get(conn, wish_id)
+            if row and row["chosen"] is not None:  # already chosen (e.g. the first answer got lost): show it
+                return {"type": 7, "data": {"components": wishes.offer_components(wish_id, n, chosen=row["chosen"])}}
+            return _only_you("Yêu cầu này đã xử lý xong.")
+        return {"type": 7, "data": {"components": wishes.offer_components(wish_id, n, chosen=index)}}
+    return _only_you("Nút này không còn dùng được.")
 
 
 def _modal_text(data: dict) -> str:

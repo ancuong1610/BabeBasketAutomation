@@ -27,7 +27,7 @@ import time
 from functools import partial
 from pathlib import Path
 
-from babebasket import buttons, config, db, llm, pricing, scene, schedule, shortlist, usage
+from babebasket import buttons, config, db, llm, pricing, scene, schedule, shortlist, usage, wishes
 from babebasket.config import DATA
 from babebasket.stores import dm, rossmann
 
@@ -418,8 +418,12 @@ def cmd_refill(cfg: dict, conn) -> list[int]:
     if not rows:
         return []
     payloads = [json.loads(r["payload"]) for r in rows]
-    live = [p for r, p in zip(rows, payloads) if r["status"] != "rejected"]
-    rejected = sum(1 for r in rows if r["status"] == "rejected")
+    # Drafts the owner asked for herself (🔎 wishes) are extra: they neither fill nor free a daily slot.
+    daily = [(r, p) for r, p in zip(rows, payloads) if not p.get("wish")]
+    if not daily:
+        return []
+    live = [p for r, p in daily if r["status"] != "rejected"]
+    rejected = sum(1 for r, _ in daily if r["status"] == "rejected")
     refills_done = sum(1 for p in payloads if p.get("refill"))
     # Only a ❌ earns a replacement: a day that is simply not fully drafted yet is not refilled.
     missing = min(rejected - refills_done, sc["per_day"] - len(live), sc.get("refill_max_per_day", 10) - refills_done)
@@ -858,6 +862,18 @@ def read_source_replies(conn, channel: str, owners: set[str], cards: dict, promp
             print(f"draft #{draft_id}: source photo replaced")
     coupons._kv(conn, key, after)
     return handled
+
+
+def wish_panel(cfg: dict) -> str:
+    """The 🔎 request post, pinned at the top of the review forum. Returns its id (thread = first message)."""
+    from babebasket import discord
+
+    thread = discord.create_post(forum_id(cfg), "🔎 Yêu cầu sản phẩm", wishes.panel_card())
+    try:
+        discord._call("PATCH", f"/channels/{thread}", {"flags": 2})  # 2 = pinned in the forum
+    except Exception as err:  # a forum pins one post only; the one already pinned stays
+        print(f"! not pinned: {err}", file=sys.stderr)
+    return thread
 
 
 def cmd_check(cfg: dict, conn) -> None:
@@ -1894,6 +1910,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("queue")
     sub.add_parser("bot", help="answer taps on review-card buttons (runs all the time: com.babebasket.bot)")
     sub.add_parser("forum-setup", help="add the status tags and guide text to [discord] forum_channel_id")
+    sub.add_parser("wish-panel", help="post the pinned 🔎 product-request post in the review forum")
     cs = sub.add_parser("costs", help="what OpenRouter calls cost, per stage and draft")
     cs.add_argument("--days", type=int, default=7)
     dl = sub.add_parser("daily")
@@ -1957,6 +1974,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "try":
         cmd_try(cfg, args.store, args.product_id, args.image, args.page)
         return 0
+    if args.cmd == "wish-panel":
+        print(f"wish post: {wish_panel(cfg)} -> put it in config.toml as [discord] wish_thread_id")
+        return 0
     conn = db.connect()
     stores = (args.store,) if getattr(args, "store", None) else ("dm", "rossmann")
     if args.cmd == "scrape":
@@ -1983,6 +2003,12 @@ def main(argv: list[str] | None = None) -> int:
                 cmd_post(cfg, conn)
         except Exception as err:
             print(f"! refill: {err}", file=sys.stderr)
+        try:                              # 🔎 products the owner asked for herself
+            wishes.offer(conn, cfg, berlin_midnight_utc())
+            if wishes.make_chosen(conn, cfg, make_draft):
+                cmd_post(cfg, conn)
+        except Exception as err:
+            print(f"! wishes: {err}", file=sys.stderr)
         cmd_publish(cfg, conn)
         for step in (sweep_notices, partial(sync_forum, cfg), partial(update_dashboard, cfg)):
             try:  # tidy-up only: never fail the run
