@@ -1,4 +1,5 @@
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -23,7 +24,8 @@ class GeminiWebTest(unittest.TestCase):
         with mock.patch.object(gemini_web, "_run", return_value=b"IMG") as run:
             out = scene.generate(PNG, PRODUCT, CFG, post=lambda *a, **k: self.fail("no OpenRouter call"))
         self.assertEqual(out, b"IMG")
-        images, prompt, ratio, _ = run.call_args.args
+        images, prompt, ratio, _, mode = run.call_args.args
+        self.assertEqual(mode, "images")
         self.assertEqual(images, [PNG])
         self.assertIn("Mixa", prompt)
         self.assertIn("3:4", prompt)
@@ -169,3 +171,139 @@ class StyleTest(unittest.TestCase):
         self.assertIn("gradient", self._prompt(image_cfg=cfg))
         self.assertIn("swatch", self._prompt("k4", image_cfg=cfg))
         self.assertIn("aisle", self._prompt("k2", image_cfg=cfg))
+
+
+class RefusalTest(unittest.TestCase):
+    """2026-12-10: Gemini answered "0 tool calls remaining"; waiting 300 s for nothing cost 5 minutes a try."""
+
+    def setUp(self):
+        import tempfile
+
+        self.tmp = Path(tempfile.mkdtemp())
+        self.patches = [mock.patch.object(gemini_web, "HOME", self.tmp),
+                        mock.patch.object(gemini_web, "COUNTER", self.tmp / "count.json"),
+                        mock.patch.object(gemini_web, "STOPPED", self.tmp / "stopped"),
+                        mock.patch.object(gemini_web.time, "sleep")]
+        for p in self.patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.cfg = {"image": {"gemini_web": {"min_gap": 0, "max_gap": 0}}}
+
+    def test_refusal_words_are_recognised(self):
+        for text in ("I cannot generate the image right now because the image generation tool is currently unavailable.",
+                     "the image generation tool isn't available in this session (0 tool calls remaining).",
+                     "the tool call limit for this request was reached",
+                     ):
+            self.assertTrue(gemini_web.REFUSAL.search(text), text)
+        for text in ("I'm having a hard time fulfilling your request. Can I help you with something else instead?",
+                     "I encountered an error doing what you asked. Could you try again?",
+                     "I seem to be encountering an error. Can I try something else for you?"):
+            self.assertTrue(gemini_web.SOFT_ERROR.search(text), text)
+            self.assertFalse(gemini_web.REFUSAL.search(text), text)
+        self.assertFalse(gemini_web.REFUSAL.search("Creating your image with Nano Banana"))
+
+    def test_a_refusal_is_not_counted_and_two_pause_the_backend(self):
+        with mock.patch.object(gemini_web, "_run", side_effect=gemini_web.ImageRefused("no tool")) as run:
+            self.assertIsNone(gemini_web.generate_image([PNG], "p", self.cfg))
+            self.assertTrue(gemini_web.last_refused)
+            self.assertEqual(gemini_web._count()["count"], 0)
+            self.assertIsNone(gemini_web.generate_image([PNG], "p", self.cfg))
+            self.assertGreater(gemini_web.paused(), 3600)
+            self.assertIsNone(gemini_web.generate_image([PNG], "p", self.cfg))   # paused: Gemini not asked
+            self.assertEqual(run.call_count, 2)
+            self.assertTrue(gemini_web.last_refused)
+
+    def test_a_per_request_error_never_starts_a_pause_and_is_marked_soft(self):
+        with mock.patch.object(gemini_web, "_run", side_effect=gemini_web.ImageError("errored")):
+            for _ in range(3):
+                self.assertIsNone(gemini_web.generate_image([PNG], "p", self.cfg))
+        self.assertTrue(gemini_web.last_soft)
+        self.assertEqual(gemini_web.paused(), 0)
+        self.assertEqual(gemini_web._count()["count"], 0)
+
+    def test_scene_steps_down_after_soft_errors_facts_then_short_rules(self):
+        sent = []
+
+        def fake(images, text, cfg):
+            sent.append(text)
+            gemini_web.last_soft = len(sent) < 3
+            return None if len(sent) < 3 else b"IMG"
+        cfg = {"image": {"backend": "gemini_web", "gemini_web": {}}}
+        product = {"brand": "Rexona", "name": "Deocreme, 60 ml"}
+        with mock.patch.object(gemini_web, "generate_image", fake):
+            self.assertEqual(scene.generate(PNG, product, cfg, style="k1", facts="- product 1: a stick"), b"IMG")
+        self.assertEqual(len(sent), 3)
+        self.assertIn("Packaging facts", sent[0])
+        self.assertIn("Hard rules", sent[1])
+        self.assertNotIn("Packaging facts", sent[1])
+        self.assertNotIn("Hard rules", sent[2])
+        self.assertIn("exactly like the attached image", sent[2])
+
+    def test_the_short_step_keeps_the_pair_note_and_does_not_forbid_hands_in_a_hand_scene(self):
+        sent = []
+
+        def fake(images, text, cfg):
+            sent.append(text)
+            gemini_web.last_soft = True
+            return None
+        cfg = {"image": {"backend": "gemini_web", "gemini_web": {}}}
+        product = {"brand": "OGX", "name": "Shampoo", "pair": {"name": "Conditioner"}}
+        with mock.patch.object(gemini_web, "generate_image", fake):
+            scene.generate(PNG, product, cfg, style="k0")
+        self.assertEqual(len(sent), 2)
+        self.assertIn("TWO products", sent[0])
+        self.assertIn("TWO products", sent[1])
+        self.assertNotIn("No hands, no people", sent[1])
+
+    def test_no_short_step_for_an_edit_or_a_swatch_photo(self):
+        sent = []
+
+        def fake(images, text, cfg):
+            sent.append(text)
+            gemini_web.last_soft = True
+            return None
+        cfg = {"image": {"backend": "gemini_web", "gemini_web": {}}}
+        with mock.patch.object(gemini_web, "generate_image", fake):
+            scene.generate(PNG, {"brand": "x", "name": "y"}, cfg, style="k1", feedback="to hơn", previous=PNG)
+        self.assertEqual(len(sent), 1)
+
+    def test_scene_does_not_step_down_after_a_hard_refusal_or_success(self):
+        sent = []
+
+        def fake(images, text, cfg):
+            sent.append(text)
+            gemini_web.last_soft = False
+            return None
+        cfg = {"image": {"backend": "gemini_web", "gemini_web": {}}}
+        with mock.patch.object(gemini_web, "generate_image", fake):
+            self.assertIsNone(scene.generate(PNG, {"brand": "x", "name": "y"}, cfg, style="k1", facts="f"))
+        self.assertEqual(len(sent), 1)
+
+    def test_a_good_image_resets_the_refusals(self):
+        with mock.patch.object(gemini_web, "_run", side_effect=gemini_web.ImageRefused("no tool")):
+            gemini_web.generate_image([PNG], "p", self.cfg)
+        with mock.patch.object(gemini_web, "_run", return_value=b"IMG"):
+            self.assertEqual(gemini_web.generate_image([PNG], "p", self.cfg), b"IMG")
+        self.assertEqual(gemini_web._count()["refused"], 0)
+        self.assertEqual(gemini_web._count()["count"], 1)
+
+    def test_more_refusal_wordings(self):
+        for text in ("I can't generate that image right now", "I'm unable to generate an image", "I cannot generate images"):
+            self.assertTrue(gemini_web.REFUSAL.search(text), text)
+
+    def test_the_pause_and_the_refusal_streak_survive_midnight(self):
+        gemini_web._save_count({"date": "2000-01-01", "count": 9, "last": 1, "pause_until": time.time() + 7200, "refused": 1})
+        data = gemini_web._count()
+        self.assertEqual(data["count"], 0)
+        self.assertEqual(data["refused"], 1)
+        self.assertGreater(gemini_web.paused(), 3600)
+
+    def test_a_plain_failure_still_counts(self):
+        with mock.patch.object(gemini_web, "_run", side_effect=TimeoutError("selector")):
+            gemini_web.generate_image([PNG], "p", self.cfg)
+        self.assertFalse(gemini_web.last_refused)
+        self.assertEqual(gemini_web._count()["count"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

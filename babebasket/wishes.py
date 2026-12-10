@@ -82,14 +82,33 @@ WORDS = [
 ]
 
 
+SEARCH_ORDER: list[str] = []   # filled below: the Vietnamese spellings of WORDS, in the same order
+
+
 def _plain(text: str) -> str:
     """Lower case without accents ("dầu gội" = "dau goi" typed fast on a phone; "fußbad" = "fussbad")."""
     text = (text or "").lower().replace("đ", "d").replace("ß", "ss").replace("’", "'")
     return "".join(c for c in unicodedata.normalize("NFD", text) if not unicodedata.combining(c))
 
 
+# What to type into dm's search for each Vietnamese word above (keyed by the word's first spelling).
+SEARCH_WORD = {
+    "kem dưỡng tay": "Handcreme", "kem chân": "Fußcreme", "dầu gội": "Shampoo", "dầu xả": "Spülung",
+    "mặt nạ tóc": "Haarkur", "dầu dưỡng tóc": "Haaröl", "xịt dưỡng": "Leave-in", "chống nhiệt": "Hitzeschutz",
+    "sữa tắm": "Duschgel", "bơ dưỡng thể": "Body Butter", "sữa dưỡng thể": "Bodylotion", "tẩy da chết": "Peeling",
+    "lăn nách": "Deo", "kem dưỡng da mặt": "Gesichtscreme", "kem dưỡng": "Creme", "sữa rửa mặt": "Waschgel",
+    "tóc xoăn": "Locken", "tóc dầu": "fettiges Haar", "tóc khô": "trockenes Haar", "da khô": "trockene Haut",
+    "vani": "Vanille", "dâu tây": "Erdbeere", "cam": "Orange", "chanh": "Zitrone", "dừa": "Kokos",
+    "sô ?cô ?la": "Schokolade", "ca ?cao": "Kakao", "bánh quy": "Cookie", "bánh": "Kuchen", "kẹo": "Candy",
+    "hoa hồng": "Rose", "oải hương": "Lavendel", "hoa lan": "Orchidee", "đào": "Pfirsich", "lựu": "Granatapfel",
+    "mật ong": "Honig", "bạc hà": "Minze", "trà xanh": "Grüntee", "không mùi": "parfumfrei",
+    "giáng sinh": "Winter", "nam": "Men",
+}
+
+
 # Typed with accents, the accents count ("dầu" oil is not "dâu" strawberry, "cảm" not "cam" orange); typed
 # without any, the plain forms are the best we can do.
+SEARCH_ORDER = [vi for vi, _ in WORDS]
 WORDS = [(re.compile(rf"(?<!\w)(?:{vi})(?!\w)", re.I), re.compile(rf"(?<!\w)(?:{_plain(vi)})(?!\w)", re.I),
           re.compile(de, re.I)) for vi, de in WORDS]
 FILLER = {_plain(w) for w in """tôi muốn cần tìm cho mình em anh chị loại sản phẩm sp hãng của có mùi hương vị với và hoặc là
@@ -162,6 +181,20 @@ def choose(conn: sqlite3.Connection, wish_id: int, index: int) -> bool:
 
 # ---- finding it ------------------------------------------------------------------------------------------
 
+def search_query(text: str) -> str:
+    """The German words for dm's search: what each Vietnamese word means plus the brand/name words as typed."""
+    accented = _plain(text) != (text or "").lower().replace("ß", "ss")
+    rest = (text or "").lower() if accented else _plain(text)
+    keywords = []
+    for (vi, vi_plain, _), vi_src in zip(WORDS, SEARCH_ORDER):
+        rx = vi if accented else vi_plain
+        if rx.search(rest):
+            keywords.append(SEARCH_WORD.get(vi_src.split("|")[0], ""))
+            rest = rx.sub(" ", rest)
+    words = [w for w in re.findall(r"[\w&'’.-]+", _plain(rest)) if len(w) > 1 and w not in FILLER and not w.isdigit()]
+    return " ".join(k for k in keywords + words if k)[:120]
+
+
 def terms(text: str) -> tuple[list[re.Pattern], list[str]]:
     """(patterns every product must match, plain words left over: brand or name words, matched as typed)."""
     accented = _plain(text) != (text or "").lower().replace("ß", "ss")
@@ -218,8 +251,64 @@ def drafted_today(conn: sqlite3.Connection, since: str) -> dict[tuple[str, str],
     return out
 
 
-def find(conn: sqlite3.Connection, cfg: dict, text: str, since: str, check=None) -> dict:
-    """What to offer for one wish: {"already": draft_id} | {"options": [...], "note": str} | {"none": reason}."""
+def _dm_live(query: str) -> list[dict]:
+    from babebasket.stores import dm
+
+    return dm.search(query)
+
+
+def find(conn: sqlite3.Connection, cfg: dict, text: str, since: str, check=None, live=None) -> dict:
+    """What to offer for one wish: {"already": draft_id} | {"options": [...]} | {"none": reason}.
+
+    The scraped catalogue first. If it has nothing usable (owner 2026-12-10: "scrape theo sản phẩm được yêu
+    cầu"), ask dm's own search for exactly this, add what it returns to the catalogue and look again. Rossmann
+    forbids search in its robots.txt, so only its already-scraped products can be offered."""
+    result = _find(conn, cfg, text, since, check)
+    dropped = any(p.get("ignored") for p in result.get("options", []))  # typed words no product in the catalogue has
+    if ("none" not in result and not dropped) or not live or result.get("no_live"):
+        return result
+    first = result
+    dan, ean = result.get("link_dan"), result.get("link_ean")
+    query = dan or ean or search_query(text)
+    if not query:
+        return result
+    try:
+        rows = live(query)
+    except Exception as err:
+        print(f"! dm search «{query}»: {err}", file=sys.stderr)
+        if "options" in first:
+            return first
+        busy = "429" in str(err)
+        return {"none": result["none"].rstrip(".") + (". Tìm trực tiếp trên dm bị giới hạn tạm thời, hãy thử lại sau vài phút."
+                                                      if busy else ". Tìm trực tiếp trên dm cũng lỗi.")}
+    if dan:
+        rows = [r for r in rows if str(r.get("product_id")) == str(dan)]
+    elif ean:
+        rows = [r for r in rows if str(r.get("gtin") or "").lstrip("0") == ean]
+    if rows and not (dan or ean):  # the search spans all of dm (make-up, eye drops...): keep what the wish asks for
+        patterns, words = terms(text)
+        kept: list[str] = []
+        for w in words:  # a typed word that fits none of them ("thử", a typo) is not required, as in _find
+            if any(matches(r, patterns, kept + [w]) for r in rows):
+                kept.append(w)
+        rows = [r for r in rows if matches(r, patterns, kept)]
+    if not rows:
+        if "options" in first:
+            return first
+        return {"none": result["none"].rstrip(".") + ". Đã tìm trực tiếp trên dm.de nhưng cũng không có."}
+    db.upsert_products(conn, rows)
+    print(f"wish: dm search «{query}» added {len(rows)} products to the catalogue", file=sys.stderr)
+    again = _find(conn, cfg, text, since, check)
+    if "none" in again:
+        if "options" in first:  # the live rows did not help: the catalogue's near matches still stand
+            return first
+        again["none"] = again["none"].rstrip(".") + ". Đã tìm trực tiếp trên dm.de."
+    else:
+        again["live"] = True
+    return again
+
+
+def _find(conn: sqlite3.Connection, cfg: dict, text: str, since: str, check=None) -> dict:
     sc = cfg["shortlist"]
     check = shortlist.with_store_stock(check or catalog.make_safety_checker(conn), cfg)
     today = drafted_today(conn, since)
@@ -229,9 +318,16 @@ def find(conn: sqlite3.Connection, cfg: dict, text: str, since: str, check=None)
     ignored: list[str] = []
     if was_link:
         if not linked:
-            return {"none": "link này chưa có trong kho hàng đã tải (chỉ có các nhóm tóc, body, mặt…)"}
+            m = DM_URL.search(text)
+            if m:  # a dm product we never scraped: dm's search can find it by its number
+                return {"none": "link này chưa có trong kho hàng đã tải.", "link_dan": m.group(1)}
+            m = DM_EAN_URL.search(text)
+            if m:  # ... or by its barcode
+                return {"none": "link này chưa có trong kho hàng đã tải.", "link_ean": m.group(1).lstrip("0")}
+            return {"none": "link Rossmann này chưa có trong kho hàng đã tải (Rossmann không cho tìm tự động).",
+                    "no_live": True}
         if linked.get("price_eur") is None:
-            return {"none": "sản phẩm này chưa có giá trong kho"}
+            return {"none": "sản phẩm này chưa có giá trong kho", "no_live": True}
         found = [linked]
     else:
         patterns, words = terms(text)
@@ -403,7 +499,7 @@ def _unarchive(thread: str) -> None:
     discord._call("PATCH", f"/channels/{thread}", {"archived": False})
 
 
-def offer(conn: sqlite3.Connection, cfg: dict, since: str, send=None, unarchive=None) -> int:
+def offer(conn: sqlite3.Connection, cfg: dict, since: str, send=None, unarchive=None, live=None) -> int:
     """Answer every new wish in the wish post. Returns how many were answered."""
     from babebasket import discord
 
@@ -412,6 +508,7 @@ def offer(conn: sqlite3.Connection, cfg: dict, since: str, send=None, unarchive=
     if not thread:
         return 0
     unarchive = unarchive or (_unarchive if send is None else None)  # tests pass their own send
+    live = _dm_live if live is None and send is None else live  # tests pass their own send
     send = send or discord._send
     for wish_id in recover_stale(conn):
         _notice(send, thread, f"⚠️ Yêu cầu #{wish_id} bị dừng giữa chừng khi đang làm bài. Hãy gửi lại yêu cầu.")
@@ -426,7 +523,7 @@ def offer(conn: sqlite3.Connection, cfg: dict, since: str, send=None, unarchive=
         if not _claim(conn, row["id"], "new", "offering"):
             continue
         try:
-            done += _answer(conn, row, thread, since, cfg, send)
+            done += _answer(conn, row, thread, since, cfg, send, live)
         except Exception as err:
             print(f"! wish #{row['id']}: {err}", file=sys.stderr)
             conn.execute("UPDATE wishes SET status = 'failed', note = ? WHERE id = ?", (str(err)[:300], row["id"]))
@@ -435,8 +532,8 @@ def offer(conn: sqlite3.Connection, cfg: dict, since: str, send=None, unarchive=
     return done
 
 
-def _answer(conn: sqlite3.Connection, row, thread: str, since: str, cfg: dict, send) -> int:
-    result = find(conn, cfg, row["text"], since)
+def _answer(conn: sqlite3.Connection, row, thread: str, since: str, cfg: dict, send, live=None) -> int:
+    result = find(conn, cfg, row["text"], since, live=live)
     head = f"🔎 Yêu cầu: «{row['text'][:120]}»"
     if "already" in result:
         draft = conn.execute("SELECT payload FROM drafts WHERE id = ?", (result["already"],)).fetchone()

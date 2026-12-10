@@ -1079,6 +1079,7 @@ def upload_image_card(cfg: dict, conn, row, payload: dict, path: str, notes: lis
         elif require_all_photos:
             return None
     edits_left = ai_tries_left(cfg, conn, row["id"])
+    retry = payload.get("image_source") == "fallback"  # no AI image on this card: offer 🔄 to ask again
     old_card = payload.get("image_message_id")
     reply_to = None if payload.get("thread_id") else row["discord_message_id"]
     card = discord.build_image_card(row["id"], payload["product"], payload["image_source"], edits_left,
@@ -1089,11 +1090,11 @@ def upload_image_card(cfg: dict, conn, row, payload: dict, path: str, notes: lis
     thread = {"in_thread": True} if payload.get("thread_id") else {}  # legacy call stays as it was
     if use_buttons(cfg, payload):
         thread["components"] = buttons.image_components(row["id"], edits_left=edits_left,
-                                                        has_text=can_reletter(payload))
+                                                        has_text=can_reletter(payload), retry=retry)
     message_id = discord.post_image_card(channel, card, path, edits_left, extra, **thread)
     if use_buttons(cfg, payload):
         buttons.register(conn, message_id, row["id"], buttons.IMAGE, edits_left=edits_left,
-                         has_text=can_reletter(payload))
+                         has_text=can_reletter(payload), retry=retry)
     payload.update(image_message_id=message_id, supporting=supporting, supporting_attached=len(extra))
     if candidates:
         selected = candidate_indexes(candidates, supporting)
@@ -1160,6 +1161,7 @@ def send_image_card(cfg: dict, conn, row, payload: dict, ai: bool, note: str = "
         payload.update(evidence=evidence, photo_rule=photo_plan(payload, cfg)["rule"], photo_gallery=gallery)
         db.set_payload(conn, draft_id, payload)
         usage.flush(conn, draft_id)
+    main_refused = False
     version = payload.get("image_versions", 0) + 1
     old_ai_image = payload.get("image_path") if payload.get("image_source") == "gemini" else None
     unposted = payload.get("unposted_image") or {}
@@ -1184,6 +1186,9 @@ def send_image_card(cfg: dict, conn, row, payload: dict, ai: bool, note: str = "
             previous = Path(scene_path).read_bytes()
         path = build_image(payload, DATA / "images" / f"draft-{draft_id}-v{version}.jpg", cfg, ai=use_ai,
                            feedback=feedback if use_ai else "", previous=previous)
+        from babebasket import gemini_web  # read now: the variant pages below call Gemini too
+
+        main_refused = (cfg.get("image", {}).get("backend") == "gemini_web") and gemini_web.last_refused
         usage.flush(conn, draft_id)
         if feedback and use_ai and not payload.get("thread_id"):
             notes.insert(0, f"✏️ {'Edited' if previous else 'New image'} with your note: “{feedback[:300]}”")
@@ -1201,9 +1206,12 @@ def send_image_card(cfg: dict, conn, row, payload: dict, ai: bool, note: str = "
         payload["image_versions"] = version
         if use_ai:
             ok = payload.get("image_source") == "gemini"
-            db.log_image_call(conn, draft_id, ok)
+            if ok or not main_refused:  # Gemini refusing to draw is not a try the owner used up
+                db.log_image_call(conn, draft_id, ok)
             if not ok:
-                notes.append("The AI image failed, so this is the plain background.")
+                again = (" Bấm 🔄 Thử lại khi bạn muốn, hoặc dùng ảnh này."
+                         if use_buttons(cfg, payload) and ai_tries_left(cfg, conn, draft_id) > 0 else "")
+                notes.append("⚠️ Ảnh AI chưa vẽ được lần này (Gemini lỗi hoặc đang bận), đây là ảnh nền trơn." + again)
         notes.extend(image_review_notes(payload))
         if feedback or text:
             payload["last_image_feedback"] = feedback or text
@@ -1551,11 +1559,13 @@ def cmd_check_images(cfg: dict, conn, *, photo_replies: set[str] | None = None) 
             if notes["last_id"]:
                 payload["feedback_seen"] = notes["last_id"]
             feedback = notes["text"]
+            retry_tap = False
             if note := buttons.pending_note(conn, message_id, payload.get("note_seen")):
+                retry_tap = note["kind"] == "retry"   # 🔄: ask the AI again for the same scene, no note
                 feedback = " / ".join(t for t in (feedback, note["text"]) if t)
                 if note["kind"] == "text":
                     taps = taps | {discord.TEXT}
-                payload["note_seen"] = note["id"]
+                payload["note_seen"] = buttons.note_key(message_id, note)
                 db.set_payload(conn, row["id"], payload)
             if decision != "reject" and update_photo_set(cfg, conn, row, payload, notes["messages"], picker_taps):
                 continue
@@ -1574,11 +1584,14 @@ def cmd_check_images(cfg: dict, conn, *, photo_replies: set[str] | None = None) 
             elif feedback and discord.TEXT in taps:  # 🔤 + reply: new words on the same scene, no AI call
                 decision = "text"
                 send_image_card(cfg, conn, row, payload, ai=False, text=feedback)
-            elif feedback:  # a written edit wins over ✅: make the image again as asked
+            elif feedback or retry_tap:  # a written edit wins over ✅: make the image again as asked
                 if ai_tries_left(cfg, conn, row["id"]) > 0:
                     decision = "edit"
-                    brief(conn, channel, message_id, "✏️ Đã nhận ghi chú. ⏳ Đang sửa ảnh, khoảng 1 phút nữa "
-                                                       "ảnh mới sẽ hiện ngay dưới đây.")
+                    brief(conn, channel, message_id,
+                          "🔄 Đã nhận. ⏳ Đang thử vẽ lại ảnh AI, khoảng 1–3 phút nữa ảnh mới sẽ hiện ngay dưới đây."
+                          if retry_tap and not feedback else
+                          "✏️ Đã nhận ghi chú. ⏳ Đang sửa ảnh, khoảng 1 phút nữa "
+                          "ảnh mới sẽ hiện ngay dưới đây.")
                     send_image_card(cfg, conn, row, payload, ai=True, feedback=feedback)
                 else:
                     decision = "edit refused"

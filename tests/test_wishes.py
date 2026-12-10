@@ -235,6 +235,104 @@ class NeonAuditTest(unittest.TestCase):
         self.assertEqual(styles[1], buttons.GREEN)
 
 
+class LiveSearchTest(unittest.TestCase):
+    """Owner 2026-12-10: a product the catalogue does not have is searched on dm.de itself."""
+
+    def setUp(self):
+        self.conn = db.connect(":memory:")
+        self.asked = []
+
+    def live_rows(self):
+        return [item("77", "Weleda", "Handcreme Granatapfel, 50 ml", "Hände", 4.7, 400, 6.95),
+                item("78", "Rossmann", "Nur ein Duschgel, 300 ml", "Dusche", 4.7, 400, 1.0)]
+
+    def live(self, query):
+        self.asked.append(query)
+        return self.live_rows()
+
+    def find(self, text, live=None, check=safe):
+        return wishes.find(self.conn, NOT_STOCK, text, "2000", check=check, live=live or self.live)
+
+    def test_a_product_the_catalogue_lacks_is_found_on_dm_and_kept(self):
+        out = self.find("kem tay lựu")
+        self.assertEqual(self.asked, ["Handcreme Granatapfel"])
+        self.assertEqual([p["product_id"] for p in out["options"]], ["77"])
+        self.assertTrue(out["live"])
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM products WHERE product_id = '77'").fetchone()[0], 1)
+
+    def test_the_catalogue_answers_first_and_dm_is_not_asked(self):
+        db.upsert_products(self.conn, [item("1", "Balea", "Handcreme Vanille, 100 ml", "Hände", 4.7, 900, 1.45)])
+        out = self.find("kem tay vani")
+        self.assertEqual(self.asked, [])
+        self.assertEqual(out["options"][0]["product_id"], "1")
+
+    def test_dm_finds_nothing_says_so(self):
+        out = self.find("kem tay lựu", live=lambda q: [])
+        self.assertIn("tìm trực tiếp trên dm.de", out["none"])
+
+    def test_dm_busy_is_told_not_a_crash(self):
+        def busy(q):
+            raise RuntimeError("HTTP 429 for GET x")
+        self.assertIn("giới hạn tạm thời", self.find("kem tay lựu", live=busy)["none"])
+
+    def test_a_dm_link_we_never_scraped_is_looked_up_by_its_number(self):
+        asked = []
+
+        def live(q):
+            asked.append(q)
+            return [item("55", "Balea", "Handcreme Neu, 100 ml", "Hände", 4.7, 300, 1.45)]
+        out = self.find("https://www.dm.de/p/d/55/balea-handcreme-neu", live=live)
+        self.assertEqual(asked, ["55"])
+        self.assertEqual(out["options"][0]["product_id"], "55")
+
+    def test_a_rossmann_link_is_not_searched(self):
+        out = self.find("https://www.rossmann.de/de/pflege-x/p/4068134235749")
+        self.assertEqual(self.asked, [])
+        self.assertIn("Rossmann không cho tìm tự động", out["none"])
+
+    def test_an_unscraped_brand_in_a_known_type_asks_dm(self):
+        db.upsert_products(self.conn, [item("1", "Balea", "Handcreme Vanille, 100 ml", "Hände", 4.7, 900, 1.45)])
+        asked = []
+
+        def live(q):
+            asked.append(q)
+            return [item("90", "Neutrogena", "Handcreme Norwegische Formel, 75 ml", "Hände", 4.8, 700, 3.2)]
+        out = self.find("kem tay Neutrogena", live=live)
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(out["options"][0]["product_id"], "90")
+
+    def test_unrelated_rows_from_a_wide_dm_search_are_not_kept(self):
+        rows = [item("77", "Weleda", "Handcreme Granatapfel, 50 ml", "Hände", 4.7, 400, 6.95),
+                item("79", "Catrice", "Mascara Lash Princess", "Augen Make-up", 4.7, 900, 5.0)]
+        self.find("kem tay lựu", live=lambda q: rows)
+        ids = {r[0] for r in self.conn.execute("SELECT product_id FROM products")}
+        self.assertEqual(ids, {"77"})
+
+    def test_when_dm_fails_the_catalogue_near_matches_still_answer(self):
+        db.upsert_products(self.conn, [item("1", "Balea", "Handcreme Vanille, 100 ml", "Hände", 4.7, 900, 1.45)])
+
+        def busy(q):
+            raise RuntimeError("HTTP 429 for GET x")
+        out = self.find("kem tay Neutrogena", live=busy)
+        self.assertEqual(out["options"][0]["product_id"], "1")
+
+    def test_a_dm_barcode_link_we_never_scraped_is_looked_up_by_barcode(self):
+        row = item("56", "Balea", "Handcreme Neu, 100 ml", "Hände", 4.7, 300, 1.45)
+        row["gtin"] = "4066447123456"
+        asked = []
+
+        def live(q):
+            asked.append(q)
+            return [row]
+        out = self.find("https://www.dm.de/balea-handcreme-p4066447123456.html", live=live)
+        self.assertEqual(asked, ["4066447123456"])
+        self.assertEqual(out["options"][0]["product_id"], "56")
+
+    def test_found_but_not_good_enough_is_still_refused(self):
+        out = self.find("kem tay lựu", live=lambda q: [item("77", "Weleda", "Handcreme Granatapfel, 50 ml", "Hände", 3.1, 400, 6.95)])
+        self.assertIn("none", out)
+
+
 class RefillWithWishesTest(unittest.TestCase):
     def test_wish_drafts_do_not_count_for_the_daily_list(self):
         from babebasket import cli

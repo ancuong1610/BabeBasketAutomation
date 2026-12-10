@@ -151,7 +151,9 @@ backend = "gemini_web"    # needs `check` in the GUI session (LaunchAgent), neve
 [image.gemini_web]
 ratio = "3:4"            # Gemini has no 4:5; postimage crops 3:4 to 1080x1350
 timeout = 300            # seconds to wait for Gemini's image (180 timed out twice on 2026-12-09)
-daily_cap = 30           # Gemini images per day, across runs (~/.babebasket/gemini-daily-count.json)
+daily_cap = 100          # Gemini images per day, across runs (~/.babebasket/gemini-daily-count.json); was 30
+mode = "images"          # "images" = Gemini's Images page (works since 2026-12-10); "chat" = the old Create-image tool
+refusal_pause_minutes = 120  # after 2 refusals in a row ("image tool unavailable") stop asking Gemini for this long
 min_gap = 5              # random pause between images, seconds
 max_gap = 10
 

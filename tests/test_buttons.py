@@ -96,13 +96,49 @@ class ImageButtonsTest(unittest.TestCase):
         self.assertEqual(reply["data"]["flags"], 64)
         note = buttons.pending_note(self.conn, "888", None)
         self.assertEqual((note["kind"], note["text"]), ("edit", "nền sáng hơn"))
-        self.assertIsNone(buttons.pending_note(self.conn, "888", note["id"]))
+        self.assertIsNone(buttons.pending_note(self.conn, "888", buttons.note_key("888", note)))
+
+    def test_a_first_note_on_a_replacement_card_is_not_mistaken_for_a_handled_one(self):
+        buttons.register(self.conn, "889", self.draft, buttons.IMAGE, edits_left=2, has_text=False, retry=True)
+        seen_on_old_card = buttons.note_key("888", {"id": 1})
+        st = buttons.state(self.conn, "889")
+        st["note"] = {"id": 1, "kind": "retry", "text": ""}
+        buttons._save(self.conn, "889", st)
+        self.assertIsNotNone(buttons.pending_note(self.conn, "889", seen_on_old_card))
 
     def test_image_card_buttons_follow_edits_left_and_text(self):
         shown = [label for label, *_ in labels(buttons.image_components(1, edits_left=0, has_text=False))]
         self.assertEqual(shown, ["Vào kho", "Bỏ"])
         shown = [label for label, *_ in labels(buttons.image_components(1, edits_left=2, has_text=True))]
         self.assertEqual(shown, ["Vào kho", "Bỏ", "Sửa ảnh (2)", "Đổi chữ"])
+
+    def test_retry_button_only_shows_when_there_is_no_ai_image_and_tries_are_left(self):
+        shown = [label for label, *_ in labels(buttons.image_components(1, edits_left=2, has_text=False, retry=True))]
+        self.assertEqual(shown, ["Vào kho", "Bỏ", "Thử lại ảnh AI", "Sửa ảnh (2)"])
+        shown = [label for label, *_ in labels(buttons.image_components(1, edits_left=0, has_text=False, retry=True))]
+        self.assertEqual(shown, ["Vào kho", "Bỏ"])
+        shown = [label for label, *_ in labels(buttons.image_components(1, edits_left=2, has_text=False))]
+        self.assertNotIn("Thử lại ảnh AI", shown)
+
+    def test_retry_tap_hands_check_one_note_with_no_text_and_can_be_tapped_again_after_it_was_handled(self):
+        answer = tap(self.conn, self.draft, "retry", message_id="888", kind="img")
+        self.assertEqual(answer["type"], 4)
+        note = buttons.pending_note(self.conn, "888", None)
+        self.assertEqual((note["kind"], note["text"]), ("retry", ""))
+        seen = buttons.note_key("888", note)
+        self.assertIsNone(buttons.pending_note(self.conn, "888", seen))
+        tap(self.conn, self.draft, "retry", message_id="888", kind="img")   # the owner asks again later
+        self.assertIsNotNone(buttons.pending_note(self.conn, "888", seen))
+
+    def test_retry_survives_a_redraw_and_is_refused_on_an_old_card(self):
+        buttons.register(self.conn, "888", self.draft, buttons.IMAGE, edits_left=2, has_text=False, retry=True)
+        st = buttons.state(self.conn, "888")
+        self.assertIn("Thử lại ảnh AI", [l for l, *_ in labels(buttons._redraw(st))])
+        payload = json.loads(self.conn.execute("SELECT payload FROM drafts").fetchone()[0])
+        payload["image_message_id"] = "999"
+        db.set_payload(self.conn, self.draft, payload)
+        self.assertEqual(tap(self.conn, self.draft, "retry", message_id="888", kind="img")["type"], 4)
+        self.assertIsNone(buttons.pending_note(self.conn, "888", None))
 
     def test_accept_reads_as_approve(self):
         tap(self.conn, self.draft, "approve", message_id="888", kind="img")

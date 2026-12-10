@@ -33,6 +33,7 @@ PROFILE = HOME / "gemini-profile"
 COUNTER = HOME / "gemini-daily-count.json"
 STOPPED = HOME / "gemini-stopped"
 URL = "https://gemini.google.com/app"
+IMAGES_URL = "https://gemini.google.com/image"   # the Images page (2026-12-10): its own composer, ratio and format
 CHROME = "/Applications/Google Chrome.app"
 
 
@@ -44,10 +45,31 @@ class GeminiCap(RuntimeError):
     """Daily image cap reached."""
 
 
+class ImageRefused(RuntimeError):
+    """Gemini answered in words that it cannot draw now (tool unavailable / no tool calls left)."""
+
+    soft = False   # True: only THIS request failed ("encountered an error"); the tool itself still works
+
+
+class ImageError(ImageRefused):
+    soft = True
+
+
+REFUSAL = re.compile(r"tool (?:call )?(?:limit|is currently unavailable|isn.t available|wasn.t available|"
+                     r"call is unavailable)|tool calls? remaining|maximum number of tool calls|"
+                     r"(?:cannot|can.?t|unable to|couldn.?t|wasn.?t able to|not able to) (?:generate|create|make) "
+                     r"(?:the |an |this |that |any )?images?", re.I)
+# Gemini's "something went wrong with THIS request": the tool works, a shorter prompt often goes through
+# (2026-12-10: #319 and #322 failed with the full rules block, the same pack with the scene alone drew in 60 s).
+SOFT_ERROR = re.compile(r"encountered an error doing what you asked|(?:seem to be )?encountering an error|"
+                        r"hard time fulfilling your request|something else instead", re.I)
+
+
 def _cfg(cfg: dict) -> dict:
     g = (cfg.get("image") or {}).get("gemini_web") or {}
     return {"ratio": g.get("ratio", "3:4"), "timeout": int(g.get("timeout", 180)),
             "daily_cap": int(g.get("daily_cap", 30)), "min_gap": float(g.get("min_gap", 5)),
+            "mode": g.get("mode", "images"), "pause_minutes": float(g.get("refusal_pause_minutes", 120)),
             "max_gap": float(g.get("max_gap", 10))}
 
 
@@ -58,14 +80,27 @@ def _count() -> dict:
         data = json.loads(COUNTER.read_text())
     except (OSError, ValueError):
         data = {}
-    if data.get("date") != date.today().isoformat():
-        data = {"date": date.today().isoformat(), "count": 0, "last": data.get("last", 0)}
+    if data.get("date") != date.today().isoformat():  # a new day resets the count, not a pause or a refusal streak
+        data = {"date": date.today().isoformat(), "count": 0, "last": data.get("last", 0),
+                "pause_until": data.get("pause_until", 0), "refused": data.get("refused", 0)}
     return data
 
 
 def _save_count(data: dict) -> None:
     HOME.mkdir(parents=True, exist_ok=True)
-    COUNTER.write_text(json.dumps(data))
+    tmp = COUNTER.with_name(COUNTER.name + ".tmp")
+    tmp.write_text(json.dumps(data))
+    os.replace(tmp, COUNTER)
+
+
+REFUSALS_BEFORE_PAUSE = 2
+last_refused = False   # the last generate_image() call ended in a refusal (the caller does not count that try)
+last_soft = False      # ... and it was only a per-request error: the caller may try again with a shorter prompt
+
+
+def paused() -> float:
+    """Seconds left of the pause after repeated refusals (0 = not paused)."""
+    return max(0.0, float(_count().get("pause_until", 0)) - time.time())
 
 
 def stopped() -> str | None:
@@ -130,7 +165,68 @@ def _suffix(data: bytes) -> str:
     return ".jpg"
 
 
-def _run(images: list[bytes], prompt: str, ratio: str, timeout: int) -> bytes:
+def _wait_for_image(page, timeout: int, ms: int, tmp: str, selector: str) -> bytes:
+    """Wait for the image's download button, then download the full-size file straight into memory."""
+    download_btn = page.locator(selector).first
+    deadline = time.time() + timeout
+    while True:
+        try:
+            download_btn.wait_for(state="attached", timeout=5000)
+            break
+        except Exception:
+            _check_page(page)
+            try:
+                text = page.locator("model-response").last.inner_text(timeout=3000) \
+                    if page.locator("model-response").count() else ""
+            except Exception:  # the answer is still being drawn into the page: look again on the next poll
+                text = ""
+            if REFUSAL.search(text):  # Gemini already said it cannot: waiting longer only wastes time
+                raise ImageRefused(f"Gemini refused: {text[:200]!r}")
+            if SOFT_ERROR.search(text):
+                raise ImageError(f"Gemini errored on this request: {text[:200]!r}")
+            if time.time() > deadline:
+                raise RuntimeError(f"no image after {timeout}s: {text[:200]!r}")
+    # Verified 2026-11-22: clicking as soon as the button is attached does nothing; wait,
+    # hover the image, then a normal click. Gemini fetches the full-size file through a few
+    # redirects first, so the download event can take 30+ s.
+    download_btn.wait_for(state="visible", timeout=30_000)
+    page.wait_for_timeout(3000)
+    page.locator("model-response img").last.hover()
+    page.wait_for_timeout(800)
+    with page.expect_download(timeout=ms) as dl:
+        download_btn.click()
+    out = Path(tmp) / "result"
+    dl.value.save_as(out)
+    data = out.read_bytes()
+    if len(data) < 10_000:
+        raise RuntimeError(f"download is only {len(data)} bytes")
+    return data
+
+
+DOWNLOAD = 'model-response button[aria-label="Download full-sized image"]'
+
+
+def _images_page(page, files: list[str], prompt: str, ratio: str, timeout: int, ms: int, tmp: str) -> bytes:
+    """Gemini's Images page (since 2026-12-10 the only place that still draws: the chat's "Create image" tool
+    answered "0 tool calls remaining"). Upload, ratio, prompt, send, download."""
+    page.goto(IMAGES_URL, wait_until="domcontentloaded")
+    page.wait_for_timeout(2500)
+    _check_page(page)
+    page.locator('[aria-label="Enter a prompt for Gemini"]').wait_for(state="visible")
+    page.locator('input[type="file"][accept^="image"]').first.set_input_files(files)
+    page.wait_for_function(
+        "n => document.querySelectorAll('img[src^=\"blob:\"]').length >= n", arg=len(files), timeout=60_000)
+    if ratio:
+        page.get_by_role("button", name=re.compile(r"Aspect ratio", re.I)).first.click()
+        page.get_by_role("menuitemradio", name=ratio).first.click()
+    box = page.locator('[aria-label="Enter a prompt for Gemini"]')
+    box.click()
+    box.fill(prompt)
+    page.locator('button[aria-label="Send message"]').click()
+    return _wait_for_image(page, timeout, ms, tmp, DOWNLOAD)
+
+
+def _run(images: list[bytes], prompt: str, ratio: str, timeout: int, mode: str = "images") -> bytes:
     from playwright.sync_api import sync_playwright
 
     if not (PROFILE / "Default").exists():
@@ -159,6 +255,8 @@ def _run(images: list[bytes], prompt: str, ratio: str, timeout: int) -> bytes:
         try:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             page.set_default_timeout(30_000)
+            if mode == "images":
+                return _images_page(page, files, prompt, ratio, timeout, ms, tmp)
             page.goto(URL, wait_until="domcontentloaded")  # /app = a new chat every time
             page.wait_for_timeout(2500)
             _check_page(page)
@@ -187,43 +285,24 @@ def _run(images: list[bytes], prompt: str, ratio: str, timeout: int) -> bytes:
             box.fill(prompt)
             page.locator('button[aria-label="Send message"]').click()
 
-            download_btn = page.locator('model-response button[aria-label="Download full-sized image"]').first
-            deadline = time.time() + timeout
-            while True:
-                try:
-                    download_btn.wait_for(state="attached", timeout=5000)
-                    break
-                except Exception:
-                    _check_page(page)
-                    if time.time() > deadline:
-                        text = page.locator("model-response").last.inner_text(timeout=3000) \
-                            if page.locator("model-response").count() else ""
-                        raise RuntimeError(f"no image after {timeout}s: {text[:200]!r}")
-            # Verified 2026-11-22: clicking as soon as the button is attached does nothing; wait,
-            # hover the image, then a normal click. Gemini fetches the full-size file through a few
-            # redirects first, so the download event can take 30+ s.
-            download_btn.wait_for(state="visible", timeout=30_000)
-            page.wait_for_timeout(3000)
-            page.locator("model-response img").last.hover()
-            page.wait_for_timeout(800)
-            with page.expect_download(timeout=ms) as dl:
-                download_btn.click()
-            out = Path(tmp) / "result"
-            dl.value.save_as(out)
-            data = out.read_bytes()
-            if len(data) < 10_000:
-                raise RuntimeError(f"download is only {len(data)} bytes")
-            return data
+            return _wait_for_image(page, timeout, ms, tmp, DOWNLOAD)
         finally:
             ctx.close()
 
 
 def generate_image(images: list[bytes], prompt: str, cfg: dict) -> bytes | None:
     """One Gemini web image from the attached images + prompt. None on any failure."""
+    global last_refused, last_soft
+    last_refused = last_soft = False
     g = _cfg(cfg)
     reason = stopped()
     if reason:
         print(f"gemini_web: stopped ({reason}); run `python3 -m babebasket gemini-login`", file=sys.stderr)
+        return None
+    left = paused()
+    if left:  # Gemini refused twice in a row: asking again at once only fails again (and costs 1-3 minutes)
+        last_refused = True
+        print(f"gemini_web: paused for {int(left // 60)} more minutes (Gemini refused to draw)", file=sys.stderr)
         return None
     count = _count()
     if count["count"] >= g["daily_cap"]:
@@ -236,7 +315,25 @@ def generate_image(images: list[bytes], prompt: str, cfg: dict) -> bytes | None:
     count["last"] = time.time()
     _save_count(count)
     try:
-        return _run(images, prompt, g["ratio"], g["timeout"])
+        data = _run(images, prompt, g["ratio"], g["timeout"], g["mode"])
+        count = _count()
+        count["refused"] = 0
+        _save_count(count)
+        return data
+    except ImageRefused as err:
+        # Gemini said in words it cannot draw (tool unavailable / no tool calls left): nothing was drawn, so
+        # the try does not count against the day or the post, and two in a row pause the backend for a while.
+        last_refused = True
+        last_soft = err.soft
+        count = _count()
+        count["count"] = max(0, count["count"] - 1)
+        if not err.soft:  # a per-request error says nothing about the tool, so it never starts a pause
+            count["refused"] = count.get("refused", 0) + 1
+        if count.get("refused", 0) >= REFUSALS_BEFORE_PAUSE:
+            count["pause_until"] = time.time() + g["pause_minutes"] * 60
+            count["refused"] = 0
+        _save_count(count)
+        print(f"gemini_web: refused: {str(err)[:200]}", file=sys.stderr)
     except GeminiStop as err:
         _stop(str(err))
         print(f"gemini_web: STOP: {err}", file=sys.stderr)

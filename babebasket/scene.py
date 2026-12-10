@@ -459,6 +459,10 @@ def _image_from_reply(reply: dict) -> bytes | None:
     return None
 
 
+SHORT_RULES = ("\n\nThe product must look exactly like the attached image (same shape, colours, brand, logo and label "
+               "text), sharp, centred and large, closed packaging only. No hands, no people, no added text.")
+
+
 def generate(
     packshot: bytes,
     product: dict,
@@ -487,6 +491,7 @@ def generate(
     if pair:
         product_name += f" + {pair.get('name', '')}"
     editing = bool(feedback and previous)
+    tail = ""
     evidence = evidence if style == "k4" else None
     contents_rule = REAL_SWATCH.format(position="THIRD" if editing else "SECOND") if evidence else CLOSED_PACKAGING
     if editing:
@@ -506,17 +511,35 @@ def generate(
                              texture_scene=f" Show only {subject} with no swatch." if not evidence else "")
         if pair:
             text += pair_note
+        tail = (pair_note if pair else "")   # what a shortened prompt must still say
         images = [packshot]
     if evidence:
         images.append(evidence)
-    if facts:
-        text += PACKAGING_NOTE.format(facts=facts)
     if feedback and not editing:
         text += FEEDBACK_NOTE.format(feedback=feedback)
+        tail += FEEDBACK_NOTE.format(feedback=feedback)
+    plain_text = text   # without the packaging facts: Gemini erred on that block for some packs (#322, 2026-12-10)
+    if facts:
+        text += PACKAGING_NOTE.format(facts=facts)
     if image_cfg.get("backend", "openrouter") == "gemini_web":  # free: the owner's Gemini in Chrome
         from babebasket import gemini_web
 
-        return gemini_web.generate_image(images, text.replace("4:5", gemini_web._cfg(cfg)["ratio"]), cfg)
+        ratio = gemini_web._cfg(cfg)["ratio"]
+        image = gemini_web.generate_image(images, text.replace("4:5", ratio), cfg)
+        if image is None and gemini_web.last_soft and not editing:
+            # "I encountered an error doing what you asked" / "I'm having a hard time fulfilling your request":
+            # Gemini's per-request error. A shorter prompt often goes through (#322: with the packaging-facts block
+            # it failed, without it the same pack drew in 95 s). Step down: no facts, then the scene + short rules.
+            # The fidelity check still compares the result with the real pack.
+            steps = [plain_text] if plain_text != text else []
+            if not evidence and not editing:   # a swatch photo or an edit needs the full rules: no short step for them
+                rules = SHORT_RULES.replace("No hands, no people, no added text.", "No added text.") if style in ("k0", "k3") else SHORT_RULES
+                steps.append(plain_text.split("\n\nHard rules:")[0] + rules + tail)
+            for step in steps:
+                image = gemini_web.generate_image(images, step.replace("4:5", ratio), cfg)
+                if image is not None or not gemini_web.last_soft:
+                    break
+        return image
     from babebasket import usage
 
     content = [{"type": "text", "text": text}] + [

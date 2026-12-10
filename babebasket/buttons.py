@@ -75,11 +75,17 @@ def emoji_taps(conn) -> dict[str, set[str]]:
     return out
 
 
-def pending_note(conn, message_id: str, seen: int | None) -> dict | None:
+def note_key(message_id: str, note: dict) -> str:
+    """What `check` stores once it has handled a note. Note ids restart at 1 on every card, so the card is part of it
+    (a bare id made the first note on a replacement card look already handled)."""
+    return f"{message_id}:{note['id']}"
+
+
+def pending_note(conn, message_id: str, seen: str | int | None) -> dict | None:
     """The newest pop-up note on an image card if `check` has not handled it yet: {id, kind, text}."""
     st = state(conn, message_id)
     note = (st or {}).get("note")
-    if note and note["id"] != seen:
+    if note and note_key(message_id, note) != str(seen):
         return note
     return None
 
@@ -126,7 +132,8 @@ def caption_components(draft_id: int, n_captions: int, st: dict | None = None) -
     return _rows(captions, styles, actions)
 
 
-def image_components(draft_id: int, st: dict | None = None, *, edits_left: int = 0, has_text: bool = True) -> list[dict]:
+def image_components(draft_id: int, st: dict | None = None, *, edits_left: int = 0, has_text: bool = True,
+                     retry: bool = False) -> list[dict]:
     st = st or {}
     done = st.get("decision")
     if done == "approve":
@@ -135,6 +142,8 @@ def image_components(draft_id: int, st: dict | None = None, *, edits_left: int =
         return _rows([_button("Đã bỏ", _id(IMAGE, draft_id, "done"), RED, REJECT, True)])
     row = [_button("Vào kho", _id(IMAGE, draft_id, "approve"), GREEN, APPROVE),
            _button("Bỏ", _id(IMAGE, draft_id, "reject"), RED, REJECT)]
+    if retry and edits_left > 0:  # the AI image did not come out: the owner decides when to ask again
+        row.append(_button("Thử lại ảnh AI", _id(IMAGE, draft_id, "retry"), BLUE, "🔄"))
     if edits_left > 0:
         row.append(_button(f"Sửa ảnh ({edits_left})", _id(IMAGE, draft_id, "edit"), BLUE, "✏️"))
     if has_text:
@@ -147,7 +156,7 @@ def _redraw(st: dict) -> list[dict]:
     if st["kind"] == CAPTION:
         return caption_components(st["draft_id"], opts.get("n", 4), st)
     return image_components(st["draft_id"], st, edits_left=opts.get("edits_left", 0),
-                            has_text=opts.get("has_text", True))
+                            has_text=opts.get("has_text", True), retry=opts.get("retry", False))
 
 
 WISH_FORM = ("🔎 Yêu cầu sản phẩm", "Hãng, loại, mùi hoặc link dm / Rossmann",
@@ -222,6 +231,10 @@ def handle(conn, interaction: dict, owners: list[str]) -> dict:
         st["decision"] = action
     elif action in ("edit", "text") and kind == IMAGE:
         return _modal(message_id, st["draft_id"], action)
+    elif action == "retry" and kind == IMAGE:
+        st["note"] = {"id": (st.get("note") or {}).get("id", 0) + 1, "kind": "retry", "text": ""}
+        _save(conn, message_id, st)
+        return _only_you("🔄 Đã nhận. ⏳ Khoảng 1–3 phút nữa ảnh AI mới sẽ hiện trong bài này.")
     else:
         return _only_you("Nút này không còn dùng được.")
     _save(conn, message_id, st)

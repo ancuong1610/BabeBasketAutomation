@@ -109,6 +109,23 @@ def crawl_category(
     return list(rows.values())
 
 
+def search(query: str, fetch: Callable[..., dict] = request_json, limit: int = 40) -> list[dict]:
+    """Products matching free text, from the search dm.de's own site uses (same endpoint and fields as the
+    crawl). ONE request, no paging: this is for a product the owner asked for (owner 2026-12-10), not a crawl.
+    dm answers 429 quickly, so one slow retry and then the error goes up."""
+    if not (query or "").strip():
+        return []
+    scraped_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    url = f"{CRAWL_URL}?" + urllib.parse.urlencode({"query": query, "pageSize": limit, "currentPage": 0})
+    data = fetch(url, retries=1, timeout=20)
+    rows: dict[str, dict] = {}
+    for product in (data or {}).get("products") or []:
+        row = parse_product(product, scraped_at)
+        if row["product_id"] != "None":
+            rows.setdefault(row["product_id"], row)
+    return list(rows.values())
+
+
 def parse_detail(data: dict) -> dict:
     """Official claims and texts from a product detail record."""
     bullets, texts, sections = [], [], {}

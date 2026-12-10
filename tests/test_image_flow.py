@@ -164,6 +164,26 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(db.image_calls_for(self.conn, draft_id), 2)
         self.assertIn("No edits left", self.replies[-1])
 
+    def test_retry_tap_asks_the_ai_again_without_a_note_when_there_was_no_ai_image(self):
+        from babebasket import buttons
+
+        draft_id = caption_approved(self.conn)
+        with mock.patch.object(cli, "build_image", side_effect=lambda payload, out, cfg, ai=True, **kw: (
+                payload.update(image_path=str(out), image_source="fallback"), str(out))[1]):
+            cli.cmd_images(CFG, self.conn)
+        self.assertEqual(self.row(draft_id)[1]["image_source"], "fallback")
+        card = self.row(draft_id)[1]["image_message_id"]
+        buttons.register(self.conn, card, draft_id, buttons.IMAGE, edits_left=1, has_text=False, retry=True)
+        st = buttons.state(self.conn, card)
+        st["note"] = {"id": 1, "kind": "retry", "text": ""}
+        buttons._save(self.conn, card, st)
+        self.decide(None)
+        self.assertEqual(self.build_kwargs[-1].get("feedback", ""), "")
+        self.assertEqual(self.builds[-1], True)
+        self.assertTrue(any("thử vẽ lại ảnh AI" in r for r in self.replies))
+        self.assertEqual(self.row(draft_id)[1]["image_source"], "gemini")
+        self.assertEqual(self.row(draft_id)[1]["note_seen"], f"{card}:1")
+
     def test_edit_tap_without_reply_reminds_once(self):
         caption_approved(self.conn)
         cli.cmd_images(CFG, self.conn)
