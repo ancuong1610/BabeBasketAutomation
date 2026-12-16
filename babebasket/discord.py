@@ -518,20 +518,36 @@ FORUM_LAYOUT = {"default_sort_order": 1, "default_forum_layout": 2}
 _TAG_IDS: dict[str, dict[str, str]] = {}
 
 
-def forum_setup(forum_id: str) -> dict[str, str]:
+def forum_setup(forum_id: str, shortcuts: str = "") -> dict[str, str]:
     """Add any missing status tags and the guide text to the forum (needs Manage Channels). Returns name -> tag id."""
     channel = _call("GET", f"/channels/{forum_id}")
     tags = channel.get("available_tags") or []
     have = {t["name"] for t in tags}
     missing = [{"name": n, "emoji_name": e} for n, e in FORUM_TAGS if n not in have]
     layout = {key: value for key, value in FORUM_LAYOUT.items() if channel.get(key) != value}
-    if missing or layout or channel.get("topic") != FORUM_TOPIC:
+    topic = forum_topic(shortcuts)
+    if missing or layout or (channel.get("topic") or "") != topic:
         keep = [{k: t[k] for k in ("id", "name", "emoji_name", "emoji_id", "moderated") if t.get(k) is not None}
                 for t in tags]
         channel = _call("PATCH", f"/channels/{forum_id}",
-                        {"available_tags": keep + missing, "topic": FORUM_TOPIC, **FORUM_LAYOUT})
+                        {"available_tags": keep + missing, "topic": topic, **FORUM_LAYOUT})
     _TAG_IDS[forum_id] = {t["name"]: t["id"] for t in channel.get("available_tags") or []}
     return _TAG_IDS[forum_id]
+
+
+def forum_topic(shortcuts: str = "") -> str:
+    """The forum's guide text; the optional first line holds clickable shortcuts to the two posts the owner needs."""
+    return (shortcuts + "\n" + FORUM_TOPIC) if shortcuts else FORUM_TOPIC
+
+
+def set_forum_shortcuts(forum_id: str, shortcuts: str) -> bool:
+    """Put the shortcut line at the top of the forum's guide text, which Discord shows above every list of posts
+    (a forum can pin only ONE post, so the second one gets a link here). True if it changed."""
+    topic = forum_topic(shortcuts)
+    if (_call("GET", f"/channels/{forum_id}").get("topic") or "") == topic:
+        return False
+    _call("PATCH", f"/channels/{forum_id}", {"topic": topic})
+    return True
 
 
 def forum_tag_id(forum_id: str, status: str) -> str | None:

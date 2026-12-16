@@ -151,10 +151,22 @@ class ForumTest(unittest.TestCase):
         coupons._kv(self.conn, "dashboard_post", "777")
         coupons._kv(self.conn, "dashboard_text", cli.dashboard_text(self.conn))  # old plain-text cache
         cli.update_dashboard(CFG, self.conn)
-        self.assertEqual(len(self.calls), 1)
-        method, path, body = self.calls[0]
-        self.assertEqual((method, path), ("PATCH", "/channels/777/messages/777"))
+        edits = [c for c in self.calls if c[1] == "/channels/777/messages/777"]
+        self.assertEqual(len(edits), 1)
+        method, path, body = edits[0]
+        self.assertEqual(method, "PATCH")
         self.assertEqual(body["components"][0]["components"][0]["custom_id"], "bb|ask|0|open|")
+
+    def test_forum_guide_text_links_both_posts_because_only_one_can_be_pinned(self):
+        from babebasket import coupons
+
+        cfg = {**CFG, "discord": {**CFG["discord"], "wish_thread_id": "888"}}
+        coupons._kv(self.conn, "dashboard_post", "777")
+        cli.update_dashboard(cfg, self.conn)
+        topics = [c[2]["topic"] for c in self.calls if c[0] == "PATCH" and "topic" in (c[2] or {})]
+        self.assertEqual(len(topics), 1)
+        self.assertTrue(topics[0].startswith("🔗 Lối tắt: 📊 Tổng quan <#777> · 🔎 Yêu cầu sản phẩm <#888>"))
+        self.assertIn("Mỗi bài là một draft", topics[0])
 
     def test_wish_panel_does_not_pin_a_second_post(self):
         thread = cli.wish_panel(CFG)

@@ -572,6 +572,12 @@ def dashboard_text(conn, now: dt.datetime | None = None) -> str:
     return "\n".join(lines)[:2000]
 
 
+def forum_shortcuts(overview_post: str | None, wish_thread: str | None) -> str:
+    links = [f"{label} <#{thread}>" for label, thread in
+             (("📊 Tổng quan", overview_post), ("🔎 Yêu cầu sản phẩm", wish_thread)) if thread]
+    return ("🔗 Lối tắt: " + " · ".join(links)) if links else ""
+
+
 def update_dashboard(cfg: dict, conn) -> None:
     """One pinned 📊 post in the forum, edited in place only when its content or buttons change."""
     from babebasket import coupons, discord
@@ -582,8 +588,10 @@ def update_dashboard(cfg: dict, conn) -> None:
     text = dashboard_text(conn)
     components = wishes.ask_components()
     # Include components in the cached state so an existing overview post gets the button on the next check.
-    state = json.dumps({"text": text, "components": components}, ensure_ascii=False)
+    wish_thread = cfg["discord"].get("wish_thread_id")
     post = coupons._kv(conn, "dashboard_post")
+    shortcuts = forum_shortcuts(post, wish_thread)
+    state = json.dumps({"text": text, "components": components, "shortcuts": shortcuts}, ensure_ascii=False)
     if post and coupons._kv(conn, "dashboard_text") == state:
         return
     try:
@@ -599,7 +607,13 @@ def update_dashboard(cfg: dict, conn) -> None:
                 discord._call("PATCH", f"/channels/{post}", {"flags": 2})  # pin it to the top (needs Manage Threads)
             except Exception as err:
                 print(f"! pin dashboard: {err}", file=sys.stderr)
-        coupons._kv(conn, "dashboard_text", state)
+        shortcuts = forum_shortcuts(post, wish_thread)
+        try:  # a forum pins one post only: the second entry point is a link in the forum's guide text
+            discord.set_forum_shortcuts(forum, shortcuts)
+        except Exception as err:
+            print(f"! forum shortcuts: {err}", file=sys.stderr)
+        coupons._kv(conn, "dashboard_text", json.dumps({"text": text, "components": components,
+                                                        "shortcuts": shortcuts}, ensure_ascii=False))
     except Exception as err:
         print(f"! dashboard: {err}", file=sys.stderr)
 
@@ -2212,7 +2226,8 @@ def main(argv: list[str] | None = None) -> int:
 
         if not forum_id(cfg):
             raise SystemExit("Set [discord] forum_channel_id in config.toml first")
-        for name, tag in discord.forum_setup(forum_id(cfg)).items():
+        for name, tag in discord.forum_setup(forum_id(cfg), forum_shortcuts(
+                coupons._kv(conn, "dashboard_post"), cfg["discord"].get("wish_thread_id"))).items():
             print(f"tag {name}: {tag}")
         update_dashboard(cfg, conn)
     elif args.cmd == "queue":
