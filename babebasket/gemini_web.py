@@ -17,6 +17,7 @@ a day (default 30), with a random 5-10 s gap between images, counted across runs
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import random
@@ -165,45 +166,215 @@ def _suffix(data: bytes) -> str:
     return ".jpg"
 
 
-def _wait_for_image(page, timeout: int, ms: int, tmp: str, selector: str) -> bytes:
-    """Wait for the image's download button, then download the full-size file straight into memory."""
-    download_btn = page.locator(selector).first
-    deadline = time.time() + timeout
-    while True:
+DOWNLOAD = 'model-response button[aria-label="Download full-sized image"]'
+DOWNLOAD_SELECTORS = (
+    DOWNLOAD,
+    'model-response button[aria-label*="download" i]',
+    'model-response button[aria-label*="herunterladen" i]',
+    'model-response button[aria-label*="tải xuống" i]',
+    'model-response [role="button"][aria-label*="download" i]',
+    'model-response [role="button"][aria-label*="herunterladen" i]',
+    'model-response [role="button"][aria-label*="tải xuống" i]',
+    'model-response a[download]',
+)
+MIN_IMAGE_WIDTH = 512
+MIN_IMAGE_BYTES = 10_000
+
+
+def _uploaded_image_srcs(page) -> set[str]:
+    """Snapshot blob: URLs of uploaded reference thumbnails before sending the prompt."""
+    try:
+        srcs = page.evaluate(
+            "() => Array.from(document.querySelectorAll('img[src^=\"blob:\"]'))"
+            ".map(im => im.currentSrc || im.getAttribute('src') || '').filter(Boolean)"
+        )
+        return set(srcs or ())
+    except Exception:
+        return set()
+
+
+def _find_download_button(page, selector: str = DOWNLOAD):
+    """Return the first matching download button locator inside model-response, or None."""
+    selectors = (selector,) + tuple(s for s in DOWNLOAD_SELECTORS if s != selector) if selector else DOWNLOAD_SELECTORS
+    for sel in selectors:
         try:
-            download_btn.wait_for(state="attached", timeout=5000)
-            break
+            loc = page.locator(sel)
+            if loc.count() > 0:
+                return loc.last
         except Exception:
-            _check_page(page)
-            try:
-                text = page.locator("model-response").last.inner_text(timeout=3000) \
-                    if page.locator("model-response").count() else ""
-            except Exception:  # the answer is still being drawn into the page: look again on the next poll
-                text = ""
-            if REFUSAL.search(text):  # Gemini already said it cannot: waiting longer only wastes time
-                raise ImageRefused(f"Gemini refused: {text[:200]!r}")
-            if SOFT_ERROR.search(text):
-                raise ImageError(f"Gemini errored on this request: {text[:200]!r}")
-            if time.time() > deadline:
-                raise RuntimeError(f"no image after {timeout}s: {text[:200]!r}")
+            continue
+    return None
+
+
+def _find_generated_image(page, exclude_srcs: set[str] | None = None,
+                          min_width: int = MIN_IMAGE_WIDTH) -> dict | None:
+    """Find a completed large <img> inside model-response (never an uploaded reference thumbnail)."""
+    excluded = list(exclude_srcs or ())
+    try:
+        return page.evaluate(
+            """([excluded, minWidth]) => {
+                const skip = new Set(excluded);
+                const imgs = Array.from(document.querySelectorAll('model-response img'));
+                for (let i = imgs.length - 1; i >= 0; i--) {
+                    const im = imgs[i];
+                    const src = im.currentSrc || im.getAttribute('src') || '';
+                    if (!src || skip.has(src) || src.startsWith('data:image/svg')) continue;
+                    if (im.complete && im.naturalWidth >= minWidth) {
+                        return {index: i, src, width: im.naturalWidth, height: im.naturalHeight};
+                    }
+                }
+                return null;
+            }""",
+            [excluded, min_width],
+        )
+    except Exception:
+        return None
+
+
+def _decode_data_url(url: str) -> bytes | None:
+    if not url or not url.startswith("data:image/") or ";base64," not in url:
+        return None
+    try:
+        return base64.b64decode(url.split(";base64,", 1)[1])
+    except Exception:
+        return None
+
+
+def _fetch_image_bytes(page, img: dict, ms: int) -> bytes:
+    """Read a generated <img>'s bytes via data URL, in-page blob fetch, context.request, or canvas."""
+    src = img.get("src") or ""
+    data = _decode_data_url(src)
+    if data and len(data) >= MIN_IMAGE_BYTES:
+        return data
+
+    # blob: URLs live in the page origin (Gemini 2026-12-16 renders full-res blob:https://gemini.google.com/...)
+    if src.startswith("blob:"):
+        try:
+            b64 = page.evaluate(
+                """async (url) => {
+                    const res = await fetch(url);
+                    if (!res.ok) return null;
+                    const buf = new Uint8Array(await res.arrayBuffer());
+                    let s = '';
+                    for (let i = 0; i < buf.length; i += 0x8000) {
+                        s += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+                    }
+                    return btoa(s);
+                }""",
+                src,
+            )
+            if b64:
+                data = base64.b64decode(b64)
+                if len(data) >= MIN_IMAGE_BYTES:
+                    return data
+        except Exception:
+            pass
+
+    # Authenticated HTTP(S) image URLs (e.g. lh3.googleusercontent.com)
+    if src.startswith(("http://", "https://")):
+        try:
+            resp = page.context.request.get(src, timeout=ms)
+            if resp.ok:
+                data = resp.body()
+                if len(data) >= MIN_IMAGE_BYTES:
+                    return data
+        except Exception:
+            pass
+
+    # Last resort: draw the <img> onto an offscreen canvas in the page
+    try:
+        data_url = page.evaluate(
+            """(idx) => {
+                const im = document.querySelectorAll('model-response img')[idx];
+                if (!im || !im.naturalWidth) return null;
+                const c = document.createElement('canvas');
+                c.width = im.naturalWidth;
+                c.height = im.naturalHeight;
+                c.getContext('2d').drawImage(im, 0, 0);
+                return c.toDataURL('image/png');
+            }""",
+            img.get("index", 0),
+        )
+        data = _decode_data_url(data_url or "")
+        if data and len(data) >= MIN_IMAGE_BYTES:
+            return data
+    except Exception:
+        pass
+
+    raise RuntimeError(f"could not read generated image bytes from {src[:80]!r}")
+
+
+def _download_via_button(page, download_btn, ms: int, tmp: str, img_index: int | None = None) -> bytes:
+    """Hover the generated image and click the download button, saving into tmp."""
     # Verified 2026-11-22: clicking as soon as the button is attached does nothing; wait,
     # hover the image, then a normal click. Gemini fetches the full-size file through a few
     # redirects first, so the download event can take 30+ s.
     download_btn.wait_for(state="visible", timeout=30_000)
     page.wait_for_timeout(3000)
-    page.locator("model-response img").last.hover()
-    page.wait_for_timeout(800)
+    imgs = page.locator("model-response img")
+    if imgs.count():
+        target = imgs.nth(img_index) if img_index is not None else imgs.last
+        try:
+            target.hover()
+            page.wait_for_timeout(800)
+        except Exception:
+            pass
     with page.expect_download(timeout=ms) as dl:
         download_btn.click()
     out = Path(tmp) / "result"
     dl.value.save_as(out)
     data = out.read_bytes()
-    if len(data) < 10_000:
+    if len(data) < MIN_IMAGE_BYTES:
         raise RuntimeError(f"download is only {len(data)} bytes")
     return data
 
 
-DOWNLOAD = 'model-response button[aria-label="Download full-sized image"]'
+def _wait_for_image(page, timeout: int, ms: int, tmp: str, selector: str = DOWNLOAD,
+                    exclude_srcs: set[str] | None = None) -> bytes:
+    """Wait for a finished generated image (download button or large <img> in model-response) and return its bytes."""
+    deadline = time.time() + timeout
+    while True:
+        download_btn = _find_download_button(page, selector)
+        if download_btn is not None:
+            try:
+                return _download_via_button(page, download_btn, ms, tmp)
+            except Exception as err:
+                img = _find_generated_image(page, exclude_srcs=exclude_srcs)
+                if img is not None:
+                    return _fetch_image_bytes(page, img, ms)
+                raise err
+
+        img = _find_generated_image(page, exclude_srcs=exclude_srcs)
+        if img is not None:
+            # Give Gemini a moment to finish settling and check if hovering reveals a download control.
+            page.wait_for_timeout(1500)
+            try:
+                page.locator("model-response img").nth(img["index"]).hover()
+                page.wait_for_timeout(800)
+            except Exception:
+                pass
+            download_btn = _find_download_button(page, selector)
+            if download_btn is not None:
+                try:
+                    return _download_via_button(page, download_btn, ms, tmp, img_index=img["index"])
+                except Exception:
+                    pass
+            latest = _find_generated_image(page, exclude_srcs=exclude_srcs) or img
+            return _fetch_image_bytes(page, latest, ms)
+
+        _check_page(page)
+        try:
+            text = page.locator("model-response").last.inner_text(timeout=3000) \
+                if page.locator("model-response").count() else ""
+        except Exception:  # the answer is still being drawn into the page: look again on the next poll
+            text = ""
+        if REFUSAL.search(text):  # Gemini already said it cannot: waiting longer only wastes time
+            raise ImageRefused(f"Gemini refused: {text[:200]!r}")
+        if SOFT_ERROR.search(text):
+            raise ImageError(f"Gemini errored on this request: {text[:200]!r}")
+        if time.time() > deadline:
+            raise RuntimeError(f"no image after {timeout}s: {text[:200]!r}")
+        page.wait_for_timeout(2000)
 
 
 def _images_page(page, files: list[str], prompt: str, ratio: str, timeout: int, ms: int, tmp: str) -> bytes:
@@ -222,8 +393,9 @@ def _images_page(page, files: list[str], prompt: str, ratio: str, timeout: int, 
     box = page.locator('[aria-label="Enter a prompt for Gemini"]')
     box.click()
     box.fill(prompt)
+    uploaded = _uploaded_image_srcs(page)
     page.locator('button[aria-label="Send message"]').click()
-    return _wait_for_image(page, timeout, ms, tmp, DOWNLOAD)
+    return _wait_for_image(page, timeout, ms, tmp, DOWNLOAD, exclude_srcs=uploaded)
 
 
 def _run(images: list[bytes], prompt: str, ratio: str, timeout: int, mode: str = "images") -> bytes:
@@ -283,9 +455,10 @@ def _run(images: list[bytes], prompt: str, ratio: str, timeout: int, mode: str =
             box = page.locator('[aria-label="Enter a prompt for Gemini"]')
             box.click()
             box.fill(prompt)
+            uploaded = _uploaded_image_srcs(page)
             page.locator('button[aria-label="Send message"]').click()
 
-            return _wait_for_image(page, timeout, ms, tmp, DOWNLOAD)
+            return _wait_for_image(page, timeout, ms, tmp, DOWNLOAD, exclude_srcs=uploaded)
         finally:
             ctx.close()
 

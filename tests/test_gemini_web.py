@@ -305,5 +305,235 @@ class RefusalTest(unittest.TestCase):
         self.assertEqual(gemini_web._count()["count"], 1)
 
 
+BIG_PNG = b"\x89PNG\r\n\x1a\n" + b"x" * 12_000
+
+
+class _FakeLocator:
+    def __init__(self, count=0, text="", on_click=None, on_hover=None):
+        self._count = count
+        self._text = text
+        self._on_click = on_click
+        self._on_hover = on_hover
+
+    def count(self):
+        return self._count
+
+    @property
+    def first(self):
+        return self
+
+    @property
+    def last(self):
+        return self
+
+    def nth(self, _idx):
+        return self
+
+    def wait_for(self, **_kwargs):
+        return None
+
+    def hover(self):
+        if self._on_hover:
+            self._on_hover()
+
+    def click(self):
+        if self._on_click:
+            self._on_click()
+
+    def inner_text(self, **_kwargs):
+        return self._text
+
+
+class _FakeDownloadCtx:
+    def __init__(self, data: bytes):
+        self._data = data
+        self.value = self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def save_as(self, path):
+        Path(path).write_bytes(self._data)
+
+
+class _FakeRequestResp:
+    def __init__(self, ok: bool, data: bytes = b""):
+        self.ok = ok
+        self._data = data
+
+    def body(self):
+        return self._data
+
+
+class _FakePage:
+    def __init__(self, locators=None, evaluate_fn=None, download_data=BIG_PNG,
+                 request_get=None, url="https://gemini.google.com/image"):
+        self.url = url
+        self._locators = locators or {}
+        self._evaluate_fn = evaluate_fn
+        self._download_data = download_data
+        self.waits = []
+        self.context = mock.Mock()
+        self.context.request.get = request_get or (lambda _url, **_kw: _FakeRequestResp(False))
+
+    def locator(self, selector: str):
+        val = self._locators.get(selector)
+        if callable(val):
+            return val()
+        return val if val is not None else _FakeLocator(0)
+
+    def wait_for_timeout(self, ms: int):
+        self.waits.append(ms)
+
+    def evaluate(self, script, arg=None):
+        if self._evaluate_fn:
+            return self._evaluate_fn(script, arg)
+        return None
+
+    def expect_download(self, **_kwargs):
+        if isinstance(self._download_data, Exception):
+            raise self._download_data
+        return _FakeDownloadCtx(self._download_data)
+
+
+class WaitForImageTest(unittest.TestCase):
+    def test_find_download_button_tries_localized_selectors(self):
+        for sel in (
+            gemini_web.DOWNLOAD,
+            'model-response button[aria-label*="herunterladen" i]',
+            'model-response button[aria-label*="tải xuống" i]',
+            'model-response a[download]',
+        ):
+            with self.subTest(selector=sel):
+                btn = _FakeLocator(1)
+                page = _FakePage(locators={sel: btn})
+                self.assertIs(gemini_web._find_download_button(page), btn)
+        self.assertIsNone(gemini_web._find_download_button(_FakePage()))
+
+    def test_fetch_image_bytes_from_blob_http_canvas_and_data_url(self):
+        import base64
+
+        b64 = base64.b64encode(BIG_PNG).decode("ascii")
+        # 1) data URL
+        data_img = {"index": 0, "src": f"data:image/png;base64,{b64}"}
+        self.assertEqual(gemini_web._fetch_image_bytes(_FakePage(), data_img, 5000), BIG_PNG)
+
+        # 2) blob: URL via in-page fetch
+        blob_page = _FakePage(evaluate_fn=lambda script, arg: b64 if "fetch(url)" in script else None)
+        blob_img = {"index": 0, "src": "blob:https://gemini.google.com/abc"}
+        self.assertEqual(gemini_web._fetch_image_bytes(blob_page, blob_img, 5000), BIG_PNG)
+
+        # 3) https:// URL via authenticated page.context.request
+        http_page = _FakePage(request_get=lambda url, **_kw: _FakeRequestResp(True, BIG_PNG))
+        http_img = {"index": 0, "src": "https://lh3.googleusercontent.com/gen-img"}
+        self.assertEqual(gemini_web._fetch_image_bytes(http_page, http_img, 5000), BIG_PNG)
+
+        # 4) canvas fallback when context.request fails
+        canvas_page = _FakePage(
+            request_get=lambda url, **_kw: _FakeRequestResp(False),
+            evaluate_fn=lambda script, arg: f"data:image/png;base64,{b64}" if "toDataURL" in script else None,
+        )
+        self.assertEqual(gemini_web._fetch_image_bytes(canvas_page, http_img, 5000), BIG_PNG)
+
+        # 5) rejects tiny payloads
+        tiny_page = _FakePage(request_get=lambda url, **_kw: _FakeRequestResp(True, b"tiny"))
+        with self.assertRaises(RuntimeError):
+            gemini_web._fetch_image_bytes(tiny_page, http_img, 5000)
+
+    def test_wait_for_image_downloads_via_localized_button(self):
+        tmp = tempfile.mkdtemp()
+        btn = _FakeLocator(1)
+        page = _FakePage(locators={
+            'model-response button[aria-label*="herunterladen" i]': btn,
+            "model-response img": _FakeLocator(1),
+        })
+        out = gemini_web._wait_for_image(page, timeout=5, ms=5000, tmp=tmp)
+        self.assertEqual(out, BIG_PNG)
+
+    def test_wait_for_image_reads_generated_blob_img_when_no_download_button(self):
+        import base64
+
+        tmp = tempfile.mkdtemp()
+        b64 = base64.b64encode(BIG_PNG).decode("ascii")
+        uploaded = "blob:https://gemini.google.com/uploaded-ref"
+        generated = "blob:https://gemini.google.com/generated-result"
+
+        def eval_fn(script, arg):
+            if "naturalWidth" in script:
+                excluded, min_w = arg
+                # Ensure uploaded reference src is excluded and only the new generated image is returned
+                self.assertIn(uploaded, excluded)
+                self.assertGreaterEqual(min_w, 512)
+                return {"index": 0, "src": generated, "width": 1752, "height": 2336}
+            if "fetch(url)" in script:
+                self.assertEqual(arg, generated)
+                return b64
+            return None
+
+        page = _FakePage(locators={"model-response img": _FakeLocator(1)}, evaluate_fn=eval_fn)
+        out = gemini_web._wait_for_image(page, timeout=5, ms=5000, tmp=tmp, exclude_srcs={uploaded})
+        self.assertEqual(out, BIG_PNG)
+
+    def test_wait_for_image_uses_download_button_revealed_on_hover(self):
+        tmp = tempfile.mkdtemp()
+        state = {"hovered": False}
+
+        def on_hover():
+            state["hovered"] = True
+
+        page = _FakePage(
+            locators={
+                "model-response img": _FakeLocator(1, on_hover=on_hover),
+                gemini_web.DOWNLOAD: lambda: _FakeLocator(1 if state["hovered"] else 0),
+            },
+            evaluate_fn=lambda script, arg: {"index": 0, "src": "https://lh3.googleusercontent.com/x",
+                                             "width": 1024, "height": 1365} if "naturalWidth" in script else None,
+        )
+        out = gemini_web._wait_for_image(page, timeout=5, ms=5000, tmp=tmp)
+        self.assertTrue(state["hovered"])
+        self.assertEqual(out, BIG_PNG)
+
+    def test_wait_for_image_falls_back_to_img_bytes_if_download_click_fails(self):
+        tmp = tempfile.mkdtemp()
+        page = _FakePage(
+            locators={
+                gemini_web.DOWNLOAD: _FakeLocator(1),
+                "model-response img": _FakeLocator(1),
+            },
+            download_data=TimeoutError("download never started"),
+            request_get=lambda url, **_kw: _FakeRequestResp(True, BIG_PNG),
+            evaluate_fn=lambda script, arg: {"index": 0, "src": "https://lh3.googleusercontent.com/x",
+                                             "width": 1024, "height": 1365} if "naturalWidth" in script else None,
+        )
+        out = gemini_web._wait_for_image(page, timeout=5, ms=5000, tmp=tmp)
+        self.assertEqual(out, BIG_PNG)
+
+    def test_wait_for_image_keeps_refusal_soft_error_and_timeout(self):
+        tmp = tempfile.mkdtemp()
+        refusal_page = _FakePage(locators={
+            "model-response": _FakeLocator(1, text="I cannot generate images right now."),
+            "body": _FakeLocator(1, text=""),
+        })
+        with self.assertRaises(gemini_web.ImageRefused):
+            gemini_web._wait_for_image(refusal_page, timeout=5, ms=5000, tmp=tmp)
+
+        soft_page = _FakePage(locators={
+            "model-response": _FakeLocator(1, text="I encountered an error doing what you asked."),
+            "body": _FakeLocator(1, text=""),
+        })
+        with self.assertRaises(gemini_web.ImageError):
+            gemini_web._wait_for_image(soft_page, timeout=5, ms=5000, tmp=tmp)
+
+        timeout_page = _FakePage(locators={
+            "model-response": _FakeLocator(1, text="Creating your image with Nano Banana 3"),
+            "body": _FakeLocator(1, text=""),
+        })
+        with self.assertRaisesRegex(RuntimeError, "no image after 0s"):
+            gemini_web._wait_for_image(timeout_page, timeout=0, ms=5000, tmp=tmp)
+
+
 if __name__ == "__main__":
     unittest.main()
