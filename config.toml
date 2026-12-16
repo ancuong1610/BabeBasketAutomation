@@ -204,3 +204,10 @@ window_start = "09:00"
 window_end = "21:00"
 min_gap_minutes = 10
 max_gap_minutes = 45
+
+[repost]
+# Daily suggestions to recycle old published posts ("đăng lại bài cũ") in the review forum.
+enabled = true
+per_day = 3              # suggestions per day (raised up to 5 when today's shortlist has fewer than 3 drafts)
+min_days = 30            # minimum age of the last published post before it can be suggested again
+cooldown_days = 90       # days before a suggested, skipped or reposted product can be suggested again

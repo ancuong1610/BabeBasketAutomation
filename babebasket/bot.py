@@ -30,7 +30,8 @@ def answer(interaction_id: str, token: str, body: dict) -> None:
 def tap(cfg: dict, raw: dict) -> dict:
     conn = db.connect()
     try:
-        return buttons.handle(conn, raw, cfg["discord"].get("owner_user_ids", []))
+        wish_thread = str(cfg.get("discord", {}).get("wish_thread_id") or "") or None
+        return buttons.handle(conn, raw, cfg["discord"].get("owner_user_ids", []), wish_thread_id=wish_thread)
     finally:
         conn.close()
 

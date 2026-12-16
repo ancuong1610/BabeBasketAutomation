@@ -19,7 +19,8 @@ from babebasket import db
 
 PREFIX = "bb"
 CAPTION, IMAGE = "cap", "img"
-ASK = "ask"   # the "🔎 Yêu cầu sản phẩm" post (babebasket/wishes.py)
+ASK = "ask"     # the "🔎 Yêu cầu sản phẩm" post (babebasket/wishes.py)
+REPOST = "rep"  # daily repost suggestions (babebasket/repost.py)
 
 # Same choices as the reactions (babebasket.discord): number = caption, k* = image style.
 CAPTION_EMOJI = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣"]
@@ -105,6 +106,10 @@ def _button(label: str, custom_id: str, style: int = GREY, emoji: str | None = N
     return button
 
 
+def _select(custom_id: str, placeholder: str, options: list[dict]) -> dict:
+    return {"type": 3, "custom_id": custom_id, "placeholder": placeholder[:150], "options": options[:25]}
+
+
 def _rows(*rows: list[dict]) -> list[dict]:
     return [{"type": 1, "components": row} for row in rows if row]
 
@@ -133,7 +138,7 @@ def caption_components(draft_id: int, n_captions: int, st: dict | None = None) -
 
 
 def image_components(draft_id: int, st: dict | None = None, *, edits_left: int = 0, has_text: bool = True,
-                     retry: bool = False) -> list[dict]:
+                     retry: bool = False, variants: list[dict] | None = None, daily_left: int = 0) -> list[dict]:
     st = st or {}
     done = st.get("decision")
     if done == "approve":
@@ -148,7 +153,25 @@ def image_components(draft_id: int, st: dict | None = None, *, edits_left: int =
         row.append(_button(f"Sửa ảnh ({edits_left})", _id(IMAGE, draft_id, "edit"), BLUE, "✏️"))
     if has_text:
         row.append(_button("Đổi chữ", _id(IMAGE, draft_id, "text"), GREY, TEXT))
-    return _rows(row)
+    rows = [row]
+    if variants and daily_left > 0:
+        if len(variants) <= 5:
+            rows.append([_button(f"Trang {v['page']}", _id(IMAGE, draft_id, "vretry", str(v["page"])),
+                                 BLUE if v.get("status") == "failed" else GREY, "🔄") for v in variants])
+            rows.append([_button(f"Trang {v['page']}", _id(IMAGE, draft_id, "vedit", str(v["page"])),
+                                 GREY, "✏️") for v in variants])
+        else:
+            failed = [v for v in variants if v.get("status") == "failed"]
+            for i in range(0, len(failed), 5):
+                rows.append([_button(f"Trang {v['page']}", _id(IMAGE, draft_id, "vretry", str(v["page"])),
+                                     BLUE, "🔄") for v in failed[i:i + 5]])
+            options = []
+            for v in variants:
+                desc = "Chưa vẽ được" if v.get("status") == "failed" else (v.get("name") or "Đã vẽ xong")
+                options.append({"label": f"Trang {v['page']}", "value": str(v["page"]), "description": desc[:100]})
+            rows.append([_select(_id(IMAGE, draft_id, "vretry_pick"), "🔄 Vẽ lại trang phụ...", options)])
+            rows.append([_select(_id(IMAGE, draft_id, "vedit_pick"), "✏️ Sửa trang phụ (kèm ghi chú)...", options)])
+    return _rows(*rows[:5])
 
 
 def _redraw(st: dict) -> list[dict]:
@@ -156,7 +179,8 @@ def _redraw(st: dict) -> list[dict]:
     if st["kind"] == CAPTION:
         return caption_components(st["draft_id"], opts.get("n", 4), st)
     return image_components(st["draft_id"], st, edits_left=opts.get("edits_left", 0),
-                            has_text=opts.get("has_text", True), retry=opts.get("retry", False))
+                            has_text=opts.get("has_text", True), retry=opts.get("retry", False),
+                            variants=opts.get("variants"), daily_left=opts.get("daily_left", 0))
 
 
 WISH_FORM = ("🔎 Yêu cầu sản phẩm", "Hãng, loại, mùi hoặc link dm / Rossmann",
@@ -164,15 +188,19 @@ WISH_FORM = ("🔎 Yêu cầu sản phẩm", "Hãng, loại, mùi hoặc link dm
 
 NOTE_FORMS = {
     "edit": ("✏️ Sửa ảnh AI", "Muốn sửa gì?", "vd: sản phẩm to hơn, nền sáng hơn"),
+    "vedit": ("✏️ Sửa ảnh phụ", "Muốn sửa gì?", "vd: sản phẩm to hơn, nền sáng hơn"),
     "text": ("🔤 Đổi chữ trên ảnh (miễn phí)", "Dòng 1 tiêu đề, các dòng sau là ý",
              "Tóc mềm mượt cả ngày\nKhông bết\nMùi thơm nhẹ"),
 }
 
 
-def _modal(message_id: str, draft_id: int, kind: str) -> dict:
+def _modal(message_id: str, draft_id: int, kind: str, *, page: int | None = None) -> dict:
     title, label, example = NOTE_FORMS[kind]
+    if page is not None:
+        title = f"✏️ Sửa Trang {page}"
+    value = f"{kind}:{page}:{message_id}" if page is not None else f"{kind}:{message_id}"
     return {"type": 9, "data": {
-        "custom_id": _id(IMAGE, draft_id, "note", f"{kind}:{message_id}"), "title": title,
+        "custom_id": _id(IMAGE, draft_id, "note", value), "title": title,
         "components": [{"type": 1, "components": [{
             "type": 4, "custom_id": "text", "label": label, "style": 2, "required": True,
             "max_length": NOTE_MAX, "placeholder": example}]}]}}
@@ -184,7 +212,7 @@ def _only_you(text: str) -> dict:
 
 # ---- one tap ---------------------------------------------------------------------------------------------
 
-def handle(conn, interaction: dict, owners: list[str]) -> dict:
+def handle(conn, interaction: dict, owners: list[str], wish_thread_id: str | None = None) -> dict:
     """Record one tap and say how Discord should answer it (an interaction callback body).
 
     `interaction` holds the raw fields we use: type (3 button, 5 pop-up sent), data, user_id, message_id.
@@ -198,18 +226,33 @@ def handle(conn, interaction: dict, owners: list[str]) -> dict:
         return _only_you("Nút này không còn dùng được.")
     _, kind, draft_id, action, value = parts
     if kind == ASK:
-        return _wish_tap(conn, int(draft_id), action, value, data)
+        return _wish_tap(conn, int(draft_id), action, value, data, wish_thread_id=wish_thread_id)
+    if kind == REPOST:
+        return _repost_tap(conn, int(draft_id), action, str(interaction.get("message_id") or ""))
     if action == "note":  # pop-up sent
-        note_kind, message_id = value.split(":", 1)
+        note_parts = value.split(":")
+        if len(note_parts) == 3:
+            note_kind, page_str, message_id = note_parts
+            page = int(page_str)
+        else:
+            note_kind, message_id = value.split(":", 1)
+            page = None
         st = state(conn, message_id)
         if not st or not _current(conn, st, message_id):
             return _only_you("Thẻ ảnh này đã cũ, hãy dùng thẻ ảnh mới nhất.")
         text = _modal_text(data)
         if not text:
             return _only_you("Chưa có nội dung.")
+        if busy := _queued_note(conn, st, message_id):
+            return _only_you(_busy_note_message(busy))
         last = (st.get("note") or {}).get("id", 0)
-        st["note"] = {"id": last + 1, "kind": note_kind, "text": text}
+        note = {"id": last + 1, "kind": note_kind, "text": text}
+        if page is not None:
+            note["page"] = page
+        st["note"] = note
         _save(conn, message_id, st)
+        if page is not None:
+            return _only_you(f"Đã nhận ghi chú sửa Trang {page}. ⏳ Khoảng 1–3 phút nữa ảnh mới sẽ hiện trong bài này.")
         what = "chữ mới" if note_kind == "text" else "ghi chú sửa ảnh"
         return _only_you(f"Đã nhận {what}. ⏳ Khoảng 1 phút nữa ảnh mới sẽ hiện trong bài này.")
 
@@ -230,18 +273,40 @@ def handle(conn, interaction: dict, owners: list[str]) -> dict:
     elif action in ("approve", "reject"):
         st["decision"] = action
     elif action in ("edit", "text") and kind == IMAGE:
+        if busy := _queued_note(conn, st, message_id):
+            return _only_you(_busy_note_message(busy))
         return _modal(message_id, st["draft_id"], action)
     elif action == "retry" and kind == IMAGE:
+        if busy := _queued_note(conn, st, message_id):
+            return _only_you(_busy_note_message(busy))
         st["note"] = {"id": (st.get("note") or {}).get("id", 0) + 1, "kind": "retry", "text": ""}
         _save(conn, message_id, st)
         return _only_you("🔄 Đã nhận. ⏳ Khoảng 1–3 phút nữa ảnh AI mới sẽ hiện trong bài này.")
+    elif action in ("vretry", "vretry_pick") and kind == IMAGE:
+        picked = value or next(iter(data.get("values") or []), "")
+        if not str(picked).isdecimal():
+            return _only_you("Nút này không còn dùng được.")
+        if busy := _queued_note(conn, st, message_id):
+            return _only_you(_busy_note_message(busy))
+        page = int(picked)
+        st["note"] = {"id": (st.get("note") or {}).get("id", 0) + 1, "kind": "vretry", "page": page, "text": ""}
+        _save(conn, message_id, st)
+        return _only_you(f"🔄 Đã nhận vẽ lại Trang {page}. ⏳ Khoảng 1–3 phút nữa ảnh mới sẽ hiện trong bài này.")
+    elif action in ("vedit", "vedit_pick") and kind == IMAGE:
+        picked = value or next(iter(data.get("values") or []), "")
+        if not str(picked).isdecimal():
+            return _only_you("Nút này không còn dùng được.")
+        if busy := _queued_note(conn, st, message_id):
+            return _only_you(_busy_note_message(busy))
+        return _modal(message_id, st["draft_id"], "vedit", page=int(picked))
     else:
         return _only_you("Nút này không còn dùng được.")
     _save(conn, message_id, st)
     return {"type": 7, "data": {"components": _redraw(st)}}  # 7 = update the card in place
 
 
-def _wish_tap(conn, wish_id: int, action: str, value: str, data: dict) -> dict:
+def _wish_tap(conn, wish_id: int, action: str, value: str, data: dict,
+              wish_thread_id: str | None = None) -> dict:
     """The wish post: "open" -> the pop-up, "wish" -> pop-up sent, "pick" -> one of the offered products."""
     from babebasket import wishes
 
@@ -257,18 +322,41 @@ def _wish_tap(conn, wish_id: int, action: str, value: str, data: dict) -> dict:
         if not text:
             return _only_you("Chưa có nội dung.")
         wishes.record(conn, text)
-        return _only_you(f"Đã nhận: «{text[:100]}». ⏳ Khoảng 1 phút nữa các lựa chọn sẽ hiện trong bài này.")
+        where = f"trong <#{wish_thread_id}>" if wish_thread_id else "trong bài yêu cầu"
+        return _only_you(f"Đã nhận: «{text[:100]}». ⏳ Khoảng 1 phút nữa các lựa chọn sẽ hiện {where}.")
     if action == "pick":
         row = wishes.get(conn, wish_id)
-        n = len(json.loads((row["options"] if row else None) or "[]"))
-        index = int(value or 0)
-        if not row or row["status"] != "offered" or not wishes.choose(conn, wish_id, index):
-            row = wishes.get(conn, wish_id)
-            if row and row["chosen"] is not None:  # already chosen (e.g. the first answer got lost): show it
-                return {"type": 7, "data": {"components": wishes.offer_components(wish_id, n, chosen=row["chosen"])}}
+        if not row:
             return _only_you("Yêu cầu này đã xử lý xong.")
-        return {"type": 7, "data": {"components": wishes.offer_components(wish_id, n, chosen=index)}}
+        n = len(json.loads(row["options"] or "[]"))
+        index = int(value or 0)
+        wishes.choose(conn, wish_id, index)
+        row = wishes.get(conn, wish_id)
+        picks = wishes.picked(conn, wish_id)
+        settled = row["status"] != "offered"
+        if not settled or picks or row["chosen"] == 0:
+            return {"type": 7, "data": {"components": wishes.offer_components(wish_id, n, picked=picks, done=settled)}}
+        return _only_you("Yêu cầu này đã xử lý xong.")
     return _only_you("Nút này không còn dùng được.")
+
+
+def _repost_tap(conn, repost_id: int, action: str, message_id: str) -> dict:
+    """One tap on a daily repost suggestion card: "repost" -> queue a new draft, "skip" -> cooldown."""
+    from babebasket import repost
+
+    row = repost.get(conn, repost_id)
+    if not row:
+        return _only_you("Gợi ý này không còn tồn tại.")
+    if row["message_id"] and message_id and str(row["message_id"]) != message_id:
+        return _only_you("Gợi ý này đã cũ.")
+    if action == "repost":
+        repost.decide(conn, repost_id, "chosen")
+    elif action == "skip":
+        repost.decide(conn, repost_id, "skipped")
+    else:
+        return _only_you("Nút này không còn dùng được.")
+    row = repost.get(conn, repost_id)
+    return {"type": 7, "data": {"components": repost.suggestion_components(repost_id, row["status"])}}
 
 
 def _modal_text(data: dict) -> str:
@@ -277,6 +365,25 @@ def _modal_text(data: dict) -> str:
             if field.get("custom_id") == "text":
                 return (field.get("value") or "").strip()[:NOTE_MAX]
     return ""
+
+
+def _queued_note(conn, st: dict, message_id: str) -> dict | None:
+    """The card's current note if `check` has not picked it up yet."""
+    note = st.get("note")
+    if not note:
+        return None
+    row = conn.execute("SELECT payload FROM drafts WHERE id = ?", (st["draft_id"],)).fetchone()
+    seen = json.loads(row["payload"]).get("note_seen") if row else None
+    if note_key(message_id, note) != str(seen):
+        return note
+    return None
+
+
+def _busy_note_message(note: dict) -> str:
+    if note.get("page") is not None:
+        return f"⏳ Đang chờ xử lý Trang {note['page']}. Đợi ảnh mới hiện rồi bấm tiếp nha."
+    what = "đổi chữ" if note.get("kind") == "text" else "ảnh chính"
+    return f"⏳ Đang chờ xử lý {what}. Đợi ảnh mới hiện rồi bấm tiếp nha."
 
 
 def _current(conn, st: dict, message_id: str) -> bool:

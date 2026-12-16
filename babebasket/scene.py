@@ -111,8 +111,6 @@ K1_SETUPS = [
     "a small matte ceramic dish beside the product, partly out of frame",
     "a loosely draped piece of silk in a matching tone, under one end of the product",
     "a textured handmade-paper surface and one small sprig of dried flowers near one edge",
-    "a glass of water partly out of frame at one side, its soft light caustics on the surface",
-    "two or three smooth natural pebbles grouped together at one side",
     "a soft window-light shadow across one side of the surface and a few water droplets",
 ]
 K1_SPOTS = ["near the top edge", "near the bottom edge", "on the left side", "on the right side",

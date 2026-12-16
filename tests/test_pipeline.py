@@ -1037,10 +1037,8 @@ class ScentPropsTest(unittest.TestCase):
         self.assertEqual(scent_props({"name": "Erdbeer Kokos Vanille Honig"}),
                          ["fresh strawberries", "coconut halves"])
 
-    def test_no_pebbles_next_to_food(self):
+    def test_no_pebbles_or_water_glass_set_ups_any_more(self):
         from babebasket import scene
 
-        food = {scene.k1_props({"product_id": str(i)}, ["fresh strawberries"]) for i in range(60)}
-        self.assertFalse(any("pebbles" in text for text in food))
-        flowers = {scene.k1_props({"product_id": str(i)}, ["orchid flowers"]) for i in range(60)}
-        self.assertTrue(any("pebbles" in text for text in flowers))
+        texts = {scene.k1_props({"product_id": str(i)}, ["orchid flowers"]) for i in range(80)}
+        self.assertFalse(any("pebbles" in t or "glass of water" in t for t in texts))

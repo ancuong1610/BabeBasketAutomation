@@ -120,12 +120,18 @@ class ImageButtonsTest(unittest.TestCase):
         shown = [label for label, *_ in labels(buttons.image_components(1, edits_left=2, has_text=False))]
         self.assertNotIn("Thử lại ảnh AI", shown)
 
+    def _mark_seen(self, seen: str) -> None:
+        payload = json.loads(self.conn.execute("SELECT payload FROM drafts WHERE id = ?", (self.draft,)).fetchone()[0])
+        payload["note_seen"] = seen
+        db.set_payload(self.conn, self.draft, payload)
+
     def test_retry_tap_hands_check_one_note_with_no_text_and_can_be_tapped_again_after_it_was_handled(self):
         answer = tap(self.conn, self.draft, "retry", message_id="888", kind="img")
         self.assertEqual(answer["type"], 4)
         note = buttons.pending_note(self.conn, "888", None)
         self.assertEqual((note["kind"], note["text"]), ("retry", ""))
         seen = buttons.note_key("888", note)
+        self._mark_seen(seen)
         self.assertIsNone(buttons.pending_note(self.conn, "888", seen))
         tap(self.conn, self.draft, "retry", message_id="888", kind="img")   # the owner asks again later
         self.assertIsNotNone(buttons.pending_note(self.conn, "888", seen))
@@ -149,6 +155,129 @@ class ImageButtonsTest(unittest.TestCase):
         payload["image_message_id"] = "999"
         db.set_payload(self.conn, self.draft, payload)
         self.assertEqual(tap(self.conn, self.draft, "approve", message_id="888", kind="img")["type"], 4)
+
+    def test_variant_buttons_show_retry_and_edit_rows_for_up_to_five_variants(self):
+        variants = [{"page": 2, "status": "ok", "name": "Honig"},
+                    {"page": 3, "status": "failed", "name": "Kokos"},
+                    {"page": 4, "status": "ok", "name": "Mango"}]
+        rows = buttons.image_components(1, edits_left=2, has_text=False, variants=variants, daily_left=5)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(labels([rows[1]]), [
+            ("Trang 2", "🔄", buttons.GREY, False),
+            ("Trang 3", "🔄", buttons.BLUE, False),
+            ("Trang 4", "🔄", buttons.GREY, False),
+        ])
+        self.assertEqual(labels([rows[2]]), [
+            ("Trang 2", "✏️", buttons.GREY, False),
+            ("Trang 3", "✏️", buttons.GREY, False),
+            ("Trang 4", "✏️", buttons.GREY, False),
+        ])
+        # Daily cap exhausted: no variant retry/edit rows.
+        capped = buttons.image_components(1, edits_left=2, has_text=False, variants=variants, daily_left=0)
+        self.assertEqual(len(capped), 1)
+
+    def test_many_variants_use_select_menus_and_stay_within_discord_limits(self):
+        variants = [{"page": p, "status": "failed" if p in (3, 5, 7) else "ok", "name": f"V{p}"}
+                    for p in range(2, 9)]  # 7 variant pages
+        rows = buttons.image_components(1, edits_left=2, has_text=False, variants=variants, daily_left=5)
+        self.assertLessEqual(len(rows), 5)
+        self.assertTrue(all(len(r["components"]) <= 5 for r in rows))
+        self.assertEqual(labels([rows[1]]), [
+            ("Trang 3", "🔄", buttons.BLUE, False),
+            ("Trang 5", "🔄", buttons.BLUE, False),
+            ("Trang 7", "🔄", buttons.BLUE, False),
+        ])
+        self.assertEqual([r["components"][0]["type"] for r in rows[2:]], [3, 3])
+        self.assertEqual(len(rows[2]["components"][0]["options"]), 7)
+        # Even 8 failed variants (worst case) still fit in <= 5 rows.
+        all_failed = [{"page": p, "status": "failed", "name": f"V{p}"} for p in range(2, 10)]
+        rows_max = buttons.image_components(1, edits_left=2, has_text=False, variants=all_failed, daily_left=5)
+        self.assertEqual(len(rows_max), 5)
+        self.assertTrue(all(len(r["components"]) <= 5 for r in rows_max))
+
+    def test_variant_retry_and_edit_taps_and_selects_record_per_page_notes(self):
+        variants = [{"page": 2, "status": "ok", "name": "A"}, {"page": 3, "status": "failed", "name": "B"}]
+        buttons.register(self.conn, "888", self.draft, buttons.IMAGE, edits_left=2, has_text=False,
+                         variants=variants, daily_left=5)
+        # Direct 🔄 Trang 3 button
+        ans = tap(self.conn, self.draft, "vretry", "3", message_id="888", kind="img")
+        self.assertEqual(ans["type"], 4)
+        self.assertIn("Trang 3", ans["data"]["content"])
+        note = buttons.pending_note(self.conn, "888", None)
+        self.assertEqual((note["kind"], note["page"], note["text"]), ("vretry", 3, ""))
+        seen = buttons.note_key("888", note)
+        self._mark_seen(seen)
+        # Select menu 🔄 for page 2
+        sel_data = {"custom_id": f"bb|img|{self.draft}|vretry_pick|", "values": ["2"]}
+        ans = buttons.handle(self.conn, {"type": 3, "data": sel_data, "user_id": OWNER, "message_id": "888"}, [OWNER])
+        self.assertEqual(ans["type"], 4)
+        note2 = buttons.pending_note(self.conn, "888", seen)
+        self.assertEqual((note2["kind"], note2["page"]), ("vretry", 2))
+        seen2 = buttons.note_key("888", note2)
+        self._mark_seen(seen2)
+        # ✏️ Trang 3 button -> modal -> submit
+        modal = tap(self.conn, self.draft, "vedit", "3", message_id="888", kind="img")
+        self.assertEqual(modal["type"], 9)
+        self.assertEqual(modal["data"]["title"], "✏️ Sửa Trang 3")
+        sent = {"custom_id": modal["data"]["custom_id"],
+                "components": [{"type": 1, "components": [{"type": 4, "custom_id": "text", "value": "nền sáng hơn"}]}]}
+        reply = buttons.handle(self.conn, {"type": 5, "data": sent, "user_id": OWNER}, [OWNER])
+        self.assertEqual(reply["data"]["flags"], 64)
+        self.assertIn("Trang 3", reply["data"]["content"])
+        note3 = buttons.pending_note(self.conn, "888", seen2)
+        self.assertEqual((note3["kind"], note3["page"], note3["text"]), ("vedit", 3, "nền sáng hơn"))
+        self._mark_seen(buttons.note_key("888", note3))
+        # Select menu ✏️ for page 2 -> modal
+        edit_sel = {"custom_id": f"bb|img|{self.draft}|vedit_pick|", "values": ["2"]}
+        modal2 = buttons.handle(self.conn, {"type": 3, "data": edit_sel, "user_id": OWNER, "message_id": "888"}, [OWNER])
+        self.assertEqual(modal2["type"], 9)
+        self.assertEqual(modal2["data"]["title"], "✏️ Sửa Trang 2")
+
+    def test_second_note_tap_is_rejected_while_unhandled_note_is_queued(self):
+        variants = [{"page": 2, "status": "ok", "name": "A"},
+                    {"page": 3, "status": "failed", "name": "B"},
+                    {"page": 5, "status": "failed", "name": "C"}]
+        buttons.register(self.conn, "888", self.draft, buttons.IMAGE, edits_left=2, has_text=False,
+                         variants=variants, daily_left=5)
+        # Open a modal for Trang 5 before anything is queued (simulates an already-open modal)
+        open_modal = tap(self.conn, self.draft, "vedit", "5", message_id="888", kind="img")
+        self.assertEqual(open_modal["type"], 9)
+
+        # Queue 🔄 Trang 3
+        first = tap(self.conn, self.draft, "vretry", "3", message_id="888", kind="img")
+        self.assertEqual(first["type"], 4)
+        self.assertIn("Trang 3", first["data"]["content"])
+
+        # Tapping 🔄 Trang 5 before check handles Trang 3 is rejected and preserves Trang 3
+        second = tap(self.conn, self.draft, "vretry", "5", message_id="888", kind="img")
+        self.assertEqual((second["type"], second["data"]["flags"]), (4, 64))
+        self.assertIn("Trang 3", second["data"]["content"])
+        self.assertIn("Đang chờ xử lý", second["data"]["content"])
+
+        # Tapping ✏️ Trang 5 is also rejected
+        third = tap(self.conn, self.draft, "vedit", "5", message_id="888", kind="img")
+        self.assertEqual((third["type"], third["data"]["flags"]), (4, 64))
+        self.assertIn("Trang 3", third["data"]["content"])
+
+        # Submitting the already-open modal for Trang 5 is also rejected without overwriting Trang 3
+        sent = {"custom_id": open_modal["data"]["custom_id"],
+                "components": [{"type": 1, "components": [{"type": 4, "custom_id": "text", "value": "sáng hơn"}]}]}
+        fourth = buttons.handle(self.conn, {"type": 5, "data": sent, "user_id": OWNER}, [OWNER])
+        self.assertEqual((fourth["type"], fourth["data"]["flags"]), (4, 64))
+        self.assertIn("Trang 3", fourth["data"]["content"])
+
+        note = buttons.pending_note(self.conn, "888", None)
+        self.assertEqual((note["kind"], note["page"]), ("vretry", 3))
+
+    def test_legacy_taps_row_without_variants_or_daily_left_redraws_cleanly(self):
+        self.conn.execute(
+            "INSERT INTO taps (message_id, draft_id, kind, state, updated_at) VALUES (?, ?, ?, ?, ?)",
+            ("880", self.draft, buttons.IMAGE, json.dumps({"opts": {"edits_left": 2, "has_text": True}}), db.now()),
+        )
+        self.conn.commit()
+        rows = buttons._redraw(buttons.state(self.conn, "880"))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual([l for l, *_ in labels(rows)], ["Vào kho", "Bỏ", "Sửa ảnh (2)", "Đổi chữ"])
 
 
 class PostWithButtonsTest(unittest.TestCase):

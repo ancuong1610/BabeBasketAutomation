@@ -111,7 +111,7 @@ EMBED_BUDGET = 5800  # Discord's limit is 6000 characters of embed text; JSON le
 
 
 def build_card(draft_id: int, product: dict, quote: dict, draft: dict, warnings: list[str],
-               has_image: bool = False, buttons: bool = False) -> dict:
+               has_image: bool = False, buttons: bool = False, repost_note: str | None = None) -> dict:
     labels = image_labels(draft)
     label_text = (f"**{labels['title']}**\n" if labels["title"] else "") + "\n".join(f"▫️ {b}" for b in labels["points"])
     if labels["subtitle"]:
@@ -193,6 +193,8 @@ def build_card(draft_id: int, product: dict, quote: dict, draft: dict, warnings:
                    "📷 đổi ảnh sản phẩm gốc: bấm 📷 · bot phản hồi trong khoảng 1 phút"
                    "\n· Kiểu ảnh: 🏪 trong cửa hàng (mặc định, có chữ) · 🎨 flat lay · 🤲 cận tay · 🫧 kết cấu "
                    "(3 kiểu sau: ảnh không chữ)")
+    if repost_note:
+        content = f"🔁 {repost_note}\n{content}"
     over = sum(len(json.dumps(e, ensure_ascii=False)) for e in embeds) - EMBED_BUDGET
     if over > 0:  # Discord refuses more than 6000 characters of embed text per message; shorten the description
         embeds[0]["description"] = embeds[0]["description"][:max(500, len(embeds[0]["description"]) - over)]

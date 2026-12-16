@@ -135,11 +135,35 @@ class ForumTest(unittest.TestCase):
         cli.cmd_post(CFG, self.conn)
         self.calls.clear()
         cli.update_dashboard(CFG, self.conn)
-        self.assertIn("Chờ duyệt caption: **1**", self.calls[0][2]["message"]["content"])
+        msg = self.calls[0][2]["message"]
+        self.assertIn("Chờ duyệt caption: **1**", msg["content"])
+        btn = msg["components"][0]["components"][0]
+        self.assertEqual(btn["custom_id"], "bb|ask|0|open|")
+        self.assertEqual(btn["label"], "Tôi muốn sản phẩm…")
         self.assertIn(("PATCH", "/channels/777", {"flags": 2}), self.calls)
         self.calls.clear()
         cli.update_dashboard(CFG, self.conn)
-        self.assertEqual(self.calls, [])                       # same text: nothing sent
+        self.assertEqual(self.calls, [])                       # same text + buttons: nothing sent
+
+    def test_existing_dashboard_gets_wish_button_on_next_update(self):
+        from babebasket import coupons
+
+        coupons._kv(self.conn, "dashboard_post", "777")
+        coupons._kv(self.conn, "dashboard_text", cli.dashboard_text(self.conn))  # old plain-text cache
+        cli.update_dashboard(CFG, self.conn)
+        self.assertEqual(len(self.calls), 1)
+        method, path, body = self.calls[0]
+        self.assertEqual((method, path), ("PATCH", "/channels/777/messages/777"))
+        self.assertEqual(body["components"][0]["components"][0]["custom_id"], "bb|ask|0|open|")
+
+    def test_wish_panel_does_not_pin_a_second_post(self):
+        thread = cli.wish_panel(CFG)
+        self.assertEqual(thread, "777")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][1], f"/channels/{FORUM}/threads")
+        btn = self.calls[0][2]["message"]["components"][0]["components"][0]
+        self.assertEqual(btn["custom_id"], "bb|ask|0|open|")
+        self.assertFalse(any(c[0] == "PATCH" and (c[2] or {}).get("flags") == 2 for c in self.calls))
 
     def test_without_forum_cards_go_to_the_channel_as_before(self):
         draft_id = drafted(self.conn)

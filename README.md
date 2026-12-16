@@ -121,7 +121,7 @@ Requirements:
 - Python 3.11+;
 - `pip install -r requirements.txt` (into `.venv`);
 - secrets in `.env` (see `.env.example`);
-- everything else in `config.toml`.
+- everything else in `config.toml` (including `[repost]` for daily old-post suggestions: `enabled`, `per_day`, `min_days`, `cooldown_days`).
 
 | Other commands | What they do |
 |---|---|

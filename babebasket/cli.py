@@ -27,7 +27,7 @@ import time
 from functools import partial
 from pathlib import Path
 
-from babebasket import buttons, config, db, llm, pricing, scene, schedule, shortlist, usage, wishes
+from babebasket import buttons, config, db, llm, pricing, repost, scene, schedule, shortlist, usage, wishes
 from babebasket.config import DATA
 from babebasket.stores import dm, rossmann
 
@@ -418,8 +418,8 @@ def cmd_refill(cfg: dict, conn) -> list[int]:
     if not rows:
         return []
     payloads = [json.loads(r["payload"]) for r in rows]
-    # Drafts the owner asked for herself (🔎 wishes) are extra: they neither fill nor free a daily slot.
-    daily = [(r, p) for r, p in zip(rows, payloads) if not p.get("wish")]
+    # Drafts the owner asked for herself (🔎 wishes) or chose to repost (🔁) are extra: they neither fill nor free a daily slot.
+    daily = [(r, p) for r, p in zip(rows, payloads) if not p.get("wish") and not p.get("repost_of")]
     if not daily:
         return []
     live = [p for r, p in daily if r["status"] != "rejected"]
@@ -573,27 +573,33 @@ def dashboard_text(conn, now: dt.datetime | None = None) -> str:
 
 
 def update_dashboard(cfg: dict, conn) -> None:
-    """One pinned 📊 post in the forum, edited in place only when its text changes."""
+    """One pinned 📊 post in the forum, edited in place only when its content or buttons change."""
     from babebasket import coupons, discord
 
     forum = forum_id(cfg)
     if not forum:
         return
     text = dashboard_text(conn)
+    components = wishes.ask_components()
+    # Include components in the cached state so an existing overview post gets the button on the next check.
+    state = json.dumps({"text": text, "components": components}, ensure_ascii=False)
     post = coupons._kv(conn, "dashboard_post")
-    if post and coupons._kv(conn, "dashboard_text") == text:
+    if post and coupons._kv(conn, "dashboard_text") == state:
         return
     try:
         if post:
-            discord._call("PATCH", f"/channels/{post}/messages/{post}", {"content": text})
+            discord._call("PATCH", f"/channels/{post}/messages/{post}",
+                          {"content": text, "components": components})
         else:
-            post = discord.create_post(forum, "📊 Tổng quan", {"content": text, "allowed_mentions": {"parse": []}})
+            post = discord.create_post(forum, "📊 Tổng quan",
+                                       {"content": text, "components": components,
+                                        "allowed_mentions": {"parse": []}})
             coupons._kv(conn, "dashboard_post", post)
             try:
                 discord._call("PATCH", f"/channels/{post}", {"flags": 2})  # pin it to the top (needs Manage Threads)
             except Exception as err:
                 print(f"! pin dashboard: {err}", file=sys.stderr)
-        coupons._kv(conn, "dashboard_text", text)
+        coupons._kv(conn, "dashboard_text", state)
     except Exception as err:
         print(f"! dashboard: {err}", file=sys.stderr)
 
@@ -638,7 +644,8 @@ def cmd_post(cfg: dict, conn) -> None:
 
         def card(with_image: bool) -> dict:
             return discord.build_card(row["id"], payload["product"], payload["quote"], payload["draft"],
-                                      payload["warnings"], has_image=with_image, buttons=with_buttons)
+                                      payload["warnings"], has_image=with_image, buttons=with_buttons,
+                                      repost_note=repost.card_note(payload))
 
         def send(with_image: bool) -> str:
             if not forum:
@@ -865,15 +872,10 @@ def read_source_replies(conn, channel: str, owners: set[str], cards: dict, promp
 
 
 def wish_panel(cfg: dict) -> str:
-    """The 🔎 request post, pinned at the top of the review forum. Returns its id (thread = first message)."""
+    """The 🔎 request post in the review forum (not pinned: 📊 Tổng quan holds the forum's single pin)."""
     from babebasket import discord
 
-    thread = discord.create_post(forum_id(cfg), "🔎 Yêu cầu sản phẩm", wishes.panel_card())
-    try:
-        discord._call("PATCH", f"/channels/{thread}", {"flags": 2})  # 2 = pinned in the forum
-    except Exception as err:  # a forum pins one post only; the one already pinned stays
-        print(f"! not pinned: {err}", file=sys.stderr)
-    return thread
+    return discord.create_post(forum_id(cfg), "🔎 Yêu cầu sản phẩm", wishes.panel_card())
 
 
 def cmd_check(cfg: dict, conn) -> None:
@@ -961,14 +963,21 @@ def run_coupons(cfg: dict, conn) -> None:
     usage.flush(conn, None)
 
 
+def ai_daily_left(cfg: dict, conn) -> int:
+    """AI image requests still allowed today (ignores per-post cap)."""
+    ic = cfg.get("image", {})
+    if not ic.get("enabled", True):
+        return 0
+    return max(0, ic.get("max_per_day", 4) - db.image_calls_today(conn))
+
+
 def ai_tries_left(cfg: dict, conn, draft_id: int) -> int:
     """Paid AI image requests still allowed for this draft, within the daily cap."""
     ic = cfg.get("image", {})
     if not ic.get("enabled", True):
         return 0
     per_post = ic.get("max_per_post", 2) - db.image_calls_for(conn, draft_id)
-    per_day = ic.get("max_per_day", 4) - db.image_calls_today(conn)
-    return max(0, min(per_post, per_day))
+    return max(0, min(per_post, ai_daily_left(cfg, conn)))
 
 
 def fit_post_ratio(img, low: float = 0.8, high: float = 1.91):
@@ -1017,12 +1026,38 @@ def attachable_photos(urls: list[str], fetch=None, max_side: int = 1440) -> list
     return out
 
 
+def variant_states(payload: dict) -> list[dict]:
+    """Per-variant page status list (index 0 = Trang 2). Synthesizes 'ok' entries for older drafts."""
+    if "variant_states" in payload:
+        return payload["variant_states"]
+    pages = payload.get("variant_pages") or []
+    return [{"page": i + 2, "status": "ok", "url": url, "path": "", "scene_path": ""} for i, url in enumerate(pages)]
+
+
+def failed_variant_pages(payload: dict) -> list[int]:
+    return [s["page"] for s in variant_states(payload) if s.get("status") == "failed"]
+
+
+def variant_button_info(payload: dict) -> list[dict]:
+    variants = payload["product"].get("variants") or []
+    states = variant_states(payload)
+    if not states and variants:
+        return []
+    return [{"page": s["page"], "status": s.get("status", "ok"),
+             "name": (variants[i].get("name") or "")[:60] if i < len(variants) else ""}
+            for i, s in enumerate(states)]
+
+
 def image_review_notes(payload: dict) -> list[str]:
     notes = [payload["image_note"]] if payload.get("image_note") else []
     fidelity = payload.get("fidelity") or {}
     if fidelity.get("match") is False:
         notes.append("⚠️ Có thể khác bao bì thật: " + " · ".join(fidelity.get("problems", []))
                      + ". Bấm ✏️ để sửa hoặc ❌ để bỏ.")
+    failed = failed_variant_pages(payload)
+    if failed:
+        pages_str = ", ".join(str(p) for p in failed)
+        notes.append(f"⚠️ Trang {pages_str} chưa vẽ được (bấm 🔄 để vẽ lại, hoặc bấm ✅ để đăng bỏ qua trang lỗi).")
     return notes
 
 
@@ -1089,12 +1124,16 @@ def upload_image_card(cfg: dict, conn, row, payload: dict, path: str, notes: lis
     channel = discord.draft_channel(cfg, payload)
     thread = {"in_thread": True} if payload.get("thread_id") else {}  # legacy call stays as it was
     if use_buttons(cfg, payload):
+        v_info = variant_button_info(payload)
+        daily_left = ai_daily_left(cfg, conn)
         thread["components"] = buttons.image_components(row["id"], edits_left=edits_left,
-                                                        has_text=can_reletter(payload), retry=retry)
+                                                        has_text=can_reletter(payload), retry=retry,
+                                                        variants=v_info, daily_left=daily_left)
     message_id = discord.post_image_card(channel, card, path, edits_left, extra, **thread)
     if use_buttons(cfg, payload):
         buttons.register(conn, message_id, row["id"], buttons.IMAGE, edits_left=edits_left,
-                         has_text=can_reletter(payload), retry=retry)
+                         has_text=can_reletter(payload), retry=retry,
+                         variants=v_info, daily_left=daily_left)
     payload.update(image_message_id=message_id, supporting=supporting, supporting_attached=len(extra))
     if candidates:
         selected = candidate_indexes(candidates, supporting)
@@ -1110,24 +1149,114 @@ def upload_image_card(cfg: dict, conn, row, payload: dict, path: str, notes: lis
     return message_id
 
 
-def make_variant_pages(cfg: dict, payload: dict, draft_id: int, ai: bool) -> list[str]:
-    """One image per other variant of the line (owner 2026-12-09): a 🎨 flat lay with props from its own scent,
-    no text. Made once per draft; an edit (✏️) only remakes the first page. A failed AI image falls back to the
-    plain background, a failed photo download leaves that variant out."""
-    pages = []
+def _build_variant_page(cfg: dict, payload: dict, draft_id: int, idx: int, ai: bool,
+                        *, feedback: str = "", previous: bytes | None = None, attempt: int = 0) -> tuple[dict, bool]:
+    """Build one variant page (idx 0 = Trang 2). Returns (state_dict, gemini_refused)."""
+    from babebasket import gemini_web
+
+    variant = (payload["product"].get("variants") or [])[idx]
     details = payload.get("variant_details") or []
-    for i, variant in enumerate(payload["product"].get("variants") or [], start=1):
-        page = {"product": dict(variant, mood_seed=payload["product"].get("product_id")),
-                "detail": details[i - 1] if i <= len(details) else {},
-                "draft": payload.get("draft") or {}, "style": "k1"}
+    page = {"product": dict(variant, mood_seed=payload["product"].get("product_id")),
+            "detail": details[idx] if idx < len(details) else {},
+            "draft": payload.get("draft") or {}, "style": "k1"}
+    suffix = f"-r{attempt}" if attempt else ""
+    out = DATA / "images" / f"draft-{draft_id}-variant{idx + 1}{suffix}.jpg"
+    try:
+        path = build_image(page, out, cfg, ai=ai, feedback=feedback if ai else "", previous=previous)
+    except Exception as err:
+        print(f"! variant page {idx + 1} for draft #{draft_id}: {err}", file=sys.stderr)
+        path = None
+    refused = ai and (cfg.get("image", {}).get("backend") == "gemini_web") and gemini_web.last_refused
+    ok = bool(path) and (not ai or page.get("image_source") != "fallback")
+    if ok:
+        return ({"page": idx + 2, "status": "ok", "url": Path(path).resolve().as_uri(),
+                 "path": str(path), "scene_path": page.get("scene_path", "")}, refused)
+    return ({"page": idx + 2, "status": "failed", "url": "", "path": "", "scene_path": ""}, refused)
+
+
+def make_variant_pages(cfg: dict, payload: dict, draft_id: int, ai: bool, conn=None, *, reserve: int = 0) -> list[str]:
+    """One image per other variant of the line (owner 2026-12-09): a 🎨 flat lay with props from its own scent,
+    no text. Made once per draft; an edit (✏️) only remakes the first page. Records per-page ok/failed status in
+    payload['variant_states']; failed pages are left out so plain backgrounds are never shown as finished pages."""
+    states = []
+    variants = payload["product"].get("variants") or []
+    for idx in range(len(variants)):
+        if conn is not None and ai and ai_daily_left(cfg, conn) <= reserve:
+            states.append({"page": idx + 2, "status": "failed", "url": "", "path": "", "scene_path": ""})
+            continue
+        state, refused = _build_variant_page(cfg, payload, draft_id, idx, ai=ai)
+        states.append(state)
+        if conn is not None and ai and (state["status"] == "ok" or not refused):
+            db.log_image_call(conn, None, state["status"] == "ok")
+    payload["variant_states"] = states
+    return [s["url"] for s in states if s["status"] == "ok" and s.get("url")]
+
+
+def regenerate_variant_page(cfg: dict, conn, row, payload: dict, page_num: int, feedback: str = "") -> None:
+    """Regenerate ONE variant page (page_num >= 2) with a single Gemini call, update payload, and re-post the card.
+    Counts against the daily Gemini cap, not against the main image's max_per_post."""
+    from babebasket import discord
+
+    draft_id = row["id"]
+    channel = discord.draft_channel(cfg, payload)
+    variants = payload["product"].get("variants") or []
+    idx = page_num - 2
+    if not (0 <= idx < len(variants)):
+        brief(conn, channel, payload["image_message_id"], f"Không có Trang {page_num} trong bài này nha.")
+        return
+    states = list(variant_states(payload))
+    while len(states) < len(variants):
+        states.append({"page": len(states) + 2, "status": "failed", "url": "", "path": "", "scene_path": ""})
+    prev = states[idx]
+    previous = None
+    if feedback and prev.get("status") == "ok" and prev.get("scene_path") and Path(prev["scene_path"]).exists():
+        previous = Path(prev["scene_path"]).read_bytes()
+    attempt = payload.get("image_versions", 1) + 1
+    new_state, refused = _build_variant_page(cfg, payload, draft_id, idx, ai=True,
+                                             feedback=feedback, previous=previous, attempt=attempt)
+    usage.flush(conn, draft_id)
+    ok = new_state["status"] == "ok"
+    if ok or not refused:
+        db.log_image_call(conn, None, ok)
+    notes = []
+    if ok:
+        old_urls = {s["url"] for s in states if s.get("url")} | set(payload.get("variant_pages") or [])
+        prev_url = prev.get("url")
+        states[idx] = new_state
+        payload["variant_states"] = states
+        ok_pages = [s["url"] for s in states if s.get("status") == "ok" and s.get("url")]
+        payload["variant_pages"] = ok_pages
+        payload["supporting"] = ok_pages + [u for u in payload.get("supporting") or []
+                                            if u not in old_urls and u not in ok_pages]
+        if prev_url and payload.get("picker"):
+            payload["picker"]["candidates"] = [p for p in payload["picker"].get("candidates", [])
+                                               if p.get("url") != prev_url]
+        if feedback:
+            notes.append(f"✏️ Đã sửa Trang {page_num} theo ghi chú: “{feedback[:300]}”")
+        else:
+            notes.append(f"🔄 Đã vẽ lại Trang {page_num}.")
+    else:
+        if prev.get("status") == "ok":
+            notes.append(f"⚠️ Trang {page_num} chưa vẽ lại được lần này (giữ ảnh cũ).")
+        else:
+            states[idx] = new_state
+            payload["variant_states"] = states
+            notes.append(f"⚠️ Trang {page_num} chưa vẽ được lần này (Gemini lỗi hoặc đang bận).")
+    notes.extend(image_review_notes(payload))
+    payload["image_versions"] = attempt
+    if feedback:
+        payload["last_image_feedback"] = f"Trang {page_num}: {feedback}"
+    # Saved before the Discord card goes out: if posting fails, the next check retries uploading this card.
+    payload["unposted_image"] = {"path": payload["image_path"], "version": attempt, "feedback": "", "text": "",
+                                 "notes": notes}
+    db.set_payload(conn, draft_id, payload)
+    upload_image_card(cfg, conn, row, payload, payload["image_path"], notes, candidates=photo_candidates(payload))
+    if payload.get("picker"):
         try:
-            path = build_image(page, DATA / "images" / f"draft-{draft_id}-variant{i}.jpg", cfg, ai=ai)
+            update_picker(cfg, conn, row, payload, set())
         except Exception as err:
-            print(f"! variant page {i} for draft #{draft_id}: {err}", file=sys.stderr)
-            path = None
-        if path:
-            pages.append(Path(path).resolve().as_uri())
-    return pages
+            print(f"! photo picker for draft #{draft_id}: {err}", file=sys.stderr)
+    print(f"draft #{draft_id}: variant page {page_num} {'ok' if ok else 'failed'}")
 
 
 def send_image_card(cfg: dict, conn, row, payload: dict, ai: bool, note: str = "", feedback: str = "",
@@ -1194,14 +1323,24 @@ def send_image_card(cfg: dict, conn, row, payload: dict, ai: bool, note: str = "
             notes.insert(0, f"✏️ {'Edited' if previous else 'New image'} with your note: “{feedback[:300]}”")
     if path is None:  # photo download failed: nothing was paid for; stay put and retry on the next check
         raise RuntimeError("product photo download failed; will retry")
-    if payload["product"].get("variants") and not payload.get("variant_pages"):
-        pages = make_variant_pages(cfg, payload, draft_id, ai=use_ai)
-        usage.flush(conn, draft_id)
-        if pages:  # none made (downloads failed): tried again with the next image
-            payload["variant_pages"] = pages
+    if (payload["product"].get("variants") and "variant_states" not in payload
+            and not payload.get("variant_pages") and not text):
+        if not use_ai:  # no AI available (cap reached, disabled, or reusing unposted): never make plain backgrounds
+            payload["variant_states"] = [{"page": i + 2, "status": "failed", "url": "", "path": "", "scene_path": ""}
+                                         for i in range(len(payload["product"]["variants"]))]
+            pages = []
+        else:
+            pages = make_variant_pages(cfg, payload, draft_id, ai=True, conn=conn, reserve=1)
+            usage.flush(conn, draft_id)
+        total_variants = len(payload["product"]["variants"])
+        payload["variant_pages"] = pages
+        if pages:
             payload["supporting"] = pages + [u for u in payload.get("supporting") or [] if u not in pages]
-            notes.append(f"🎨 {len(pages)} trang cho các phiên bản khác (flat lay theo mùi, không chữ).")
-            db.set_payload(conn, draft_id, payload)
+            if len(pages) == total_variants:
+                notes.append(f"🎨 {len(pages)} trang cho các phiên bản khác (flat lay theo mùi, không chữ).")
+            else:
+                notes.append(f"🎨 {len(pages)}/{total_variants} trang phiên bản khác đã vẽ xong (flat lay theo mùi, không chữ).")
+        db.set_payload(conn, draft_id, payload)
     if not unposted.get("path") or unposted.get("path") != path:
         payload["image_versions"] = version
         if use_ai:
@@ -1363,7 +1502,7 @@ def update_picker(cfg: dict, conn, row, payload: dict, taps: set[str],
                                             payload.get("image_card_note", "\n".join(image_review_notes(payload))),
                                             supporting=urls,
                                             has_text=can_reletter(payload), attached=len(extra), picker=True,
-                                            **image_card_version(cfg, payload))
+                                            buttons=use_buttons(cfg, payload), **image_card_version(cfg, payload))
             discord.edit_image_card(channel, image_id, card, payload["image_path"], extra)
             payload.update(supporting=urls, supporting_attached=len(extra))
         # Keep the new attachment state if Discord needs a second attempt to update the picker.
@@ -1560,11 +1699,15 @@ def cmd_check_images(cfg: dict, conn, *, photo_replies: set[str] | None = None) 
                 payload["feedback_seen"] = notes["last_id"]
             feedback = notes["text"]
             retry_tap = False
+            variant_note = None
             if note := buttons.pending_note(conn, message_id, payload.get("note_seen")):
-                retry_tap = note["kind"] == "retry"   # 🔄: ask the AI again for the same scene, no note
-                feedback = " / ".join(t for t in (feedback, note["text"]) if t)
-                if note["kind"] == "text":
-                    taps = taps | {discord.TEXT}
+                if note["kind"] in ("vretry", "vedit"):
+                    variant_note = note
+                else:
+                    retry_tap = note["kind"] == "retry"   # 🔄: ask the AI again for the same scene, no note
+                    feedback = " / ".join(t for t in (feedback, note["text"]) if t)
+                    if note["kind"] == "text":
+                        taps = taps | {discord.TEXT}
                 payload["note_seen"] = buttons.note_key(message_id, note)
                 db.set_payload(conn, row["id"], payload)
             if decision != "reject" and update_photo_set(cfg, conn, row, payload, notes["messages"], picker_taps):
@@ -1581,6 +1724,22 @@ def cmd_check_images(cfg: dict, conn, *, photo_replies: set[str] | None = None) 
                     brief(conn, channel, message_id, f"❌ Draft #{row['id']} dropped.")
                 finally:
                     archive_draft_thread(payload)
+            elif variant_note:
+                page_num = variant_note["page"]
+                v_feedback = variant_note.get("text", "")
+                if ai_daily_left(cfg, conn) > 0:
+                    decision = f"variant {page_num} {'edit' if v_feedback else 'retry'}"
+                    brief(conn, channel, message_id,
+                          f"✏️ Đã nhận ghi chú sửa Trang {page_num}. ⏳ Đang vẽ lại Trang {page_num}, "
+                          "khoảng 1–3 phút nữa thẻ ảnh mới sẽ hiện ngay dưới đây."
+                          if v_feedback else
+                          f"🔄 Đã nhận. ⏳ Đang vẽ lại Trang {page_num}, khoảng 1–3 phút nữa "
+                          "thẻ ảnh mới sẽ hiện ngay dưới đây.")
+                    regenerate_variant_page(cfg, conn, row, payload, page_num, feedback=v_feedback)
+                else:
+                    decision = "variant edit refused"
+                    brief(conn, channel, message_id,
+                          "⚠️ Đã hết lượt vẽ ảnh AI hôm nay (xem [image] max_per_day trong config.toml). Bấm ✅ hoặc ❌.")
             elif feedback and discord.TEXT in taps:  # 🔤 + reply: new words on the same scene, no AI call
                 decision = "text"
                 send_image_card(cfg, conn, row, payload, ai=False, text=feedback)
@@ -1600,17 +1759,27 @@ def cmd_check_images(cfg: dict, conn, *, photo_replies: set[str] | None = None) 
             elif decision == "accept":
                 if picker and picker_photo_waiting(picker):
                     continue
+                failed = failed_variant_pages(payload)
+                if failed:
+                    failed_urls = {s["url"] for s in variant_states(payload) if s.get("status") == "failed" and s.get("url")}
+                    if failed_urls and payload.get("supporting"):
+                        payload["supporting"] = [u for u in payload["supporting"] if u not in failed_urls]
+                skipped = f" (bỏ qua Trang {', '.join(str(p) for p in failed)} chưa vẽ được)" if failed else ""
                 if schedule.enabled(cfg):
                     slot = schedule.next_slot(cfg, conn)
                     payload["publish_at"] = slot.isoformat(timespec="seconds")
                     db.set_payload(conn, row["id"], payload)
                     db.set_status(conn, row["id"], "ready", decided_at=db.now())
                     brief(conn, channel, message_id,
-                                  f"✅ Ảnh draft #{row['id']} đã duyệt. 📦 Đã vào kho chuẩn bị đăng, "
+                                  f"✅ Ảnh draft #{row['id']} đã duyệt{skipped}. 📦 Đã vào kho chuẩn bị đăng, "
                                   f"dự kiến đăng lúc {schedule.local_label(slot)}.")
                 else:
+                    if failed:
+                        db.set_payload(conn, row["id"], payload)
                     db.set_status(conn, row["id"], "ready", decided_at=db.now())
-                    brief(conn, channel, message_id, f"✅ Image for draft #{row['id']} approved. Queued for posting.")
+                    msg = (f"✅ Ảnh draft #{row['id']} đã duyệt{skipped}. Đã đưa vào hàng chờ đăng."
+                           if skipped else f"✅ Image for draft #{row['id']} approved. Queued for posting.")
+                    brief(conn, channel, message_id, msg)
             elif decision == "edit" and payload.get("edit_hint_for") != message_id:  # ✏️ tapped, no reply yet
                 payload["edit_hint_for"] = message_id
                 db.set_payload(conn, row["id"], payload)
@@ -1812,7 +1981,7 @@ def _publish_ready(cfg: dict, conn, enabled: list[str]) -> None:
                             image_url, extra_images = (urls[0] if urls else None), urls[1:]
                         else:
                             image_url = discord.card_image_url(channel, payload.get("image_message_id") or card)
-                            extra_images = payload.get("supporting") or []
+                            extra_images = [u for u in payload.get("supporting") or [] if not u.startswith("file://")]
                     except Exception as err:
                         image_error = err
                 if image_error:
@@ -2022,6 +2191,14 @@ def main(argv: list[str] | None = None) -> int:
                 cmd_post(cfg, conn)
         except Exception as err:
             print(f"! wishes: {err}", file=sys.stderr)
+        try:                              # 🔁 old published posts offered for reposting
+            berlin_now = dt.datetime.now(schedule.TZ)
+            if not daily_running() and (berlin_now.hour >= 8 or repost.fresh_drafts_today(conn, berlin_now) > 0):
+                repost.offer(conn, cfg, now=berlin_now)
+            if repost.make_chosen(conn, cfg, make_draft):
+                cmd_post(cfg, conn)
+        except Exception as err:
+            print(f"! repost: {err}", file=sys.stderr)
         cmd_publish(cfg, conn)
         for step in (sweep_notices, partial(sync_forum, cfg), partial(update_dashboard, cfg)):
             try:  # tidy-up only: never fail the run

@@ -1,14 +1,14 @@
 """The owner asks for a product herself (owner 2026-12-10): "kem tay mùi vani", "Gliss", or a dm/Rossmann link.
 
-Flow, all in the review forum's pinned "🔎 Yêu cầu sản phẩm" post (`[discord] wish_thread_id`, made by
-`python -m babebasket wish-panel`):
+Flow, in the review forum's "🔎 Yêu cầu sản phẩm" post (`[discord] wish_thread_id`, made by
+`python -m babebasket wish-panel`) and via the same button on the pinned "📊 Tổng quan" post:
 
 1. The owner taps "Tôi muốn sản phẩm…" and types what she wants (the bot stores it: `record`).
 2. `check` looks for it (`find`): first in today's drafts (then it just points at that post), else in the whole
    scraped catalogue with the usual rules (rating, price, no lips or gas sprays, in stock in her dm stores),
    best score first. It answers with up to 3 options and a button for each (`offer`).
-3. She taps one (`choose`); the next `check` drafts it like any other product (`make_chosen`) and the card shows
-   up in the forum. The "one line per 30 days" and "one type per day" rules do not apply: she chose it.
+3. She can tap one or more options (`choose`); the next `check` drafts each picked option (`make_chosen`) and
+   the card shows up in the forum. The "one line per 30 days" and "one type per day" rules do not apply: she chose it.
 """
 
 from __future__ import annotations
@@ -34,11 +34,19 @@ CREATE TABLE IF NOT EXISTS wishes (
     status TEXT NOT NULL DEFAULT 'new',
     options TEXT, message_id TEXT, chosen INTEGER, draft_id INTEGER, note TEXT, claimed_at TEXT
 );
+CREATE TABLE IF NOT EXISTS wish_picks (
+    wish_id INTEGER NOT NULL,
+    idx INTEGER NOT NULL,
+    -- chosen -> drafting -> done | failed
+    status TEXT NOT NULL DEFAULT 'chosen',
+    draft_id INTEGER, note TEXT, claimed_at TEXT,
+    PRIMARY KEY (wish_id, idx)
+);
 """
 
 # Vietnamese (and English) words the owner may type -> what the German product names say.
 WORDS = [
-    (r"kem dưỡng tay|kem tay|hand ?cream|handcreme", r"hand(creme|balsam|lotion|serum|maske)|hand-? ?(&|und) ?nagel"),
+    (r"kem dưỡng tay|kem tay|hand ?cream|handcreme", r"hand(creme|cream|balsam|lotion|serum|maske)|hand-? ?(&|und) ?nagel"),
     (r"kem chân|foot ?cream", r"fuß|fuss|foot"),
     (r"dầu gội|gội đầu|shampoo", r"shampoo"),
     (r"dầu xả|conditioner|spülung", r"spülung|conditioner"),
@@ -139,6 +147,7 @@ def _claim(conn: sqlite3.Connection, wish_id: int, old: str, new: str) -> bool:
 def recover_stale(conn: sqlite3.Connection, now: dt.datetime | None = None) -> list[int]:
     """Neon audit 2026-12-10: a run that died mid-way left wishes stuck. 'offering' is searched again;
     'drafting' fails (a draft may already exist, so it is never drafted twice) and she is told."""
+    setup(conn)
     now = now or dt.datetime.now(dt.timezone.utc)
     cutoff = (now - dt.timedelta(minutes=STALE_MINUTES)).isoformat(timespec="seconds")
     conn.execute("UPDATE wishes SET status = 'new' WHERE status = 'offering' AND coalesce(claimed_at, '') < ?",
@@ -148,6 +157,16 @@ def recover_stale(conn: sqlite3.Connection, now: dt.datetime | None = None) -> l
     for wish_id in stuck:
         conn.execute("UPDATE wishes SET status = 'failed', note = 'drafting stopped half-way' WHERE id = ?",
                      (wish_id,))
+    stuck_picks = conn.execute(
+        "SELECT wish_id, idx FROM wish_picks WHERE status = 'drafting' AND coalesce(claimed_at, '') < ?",
+        (cutoff,)).fetchall()
+    for r in stuck_picks:
+        conn.execute("UPDATE wish_picks SET status = 'failed', note = 'drafting stopped half-way' "
+                     "WHERE wish_id = ? AND idx = ?", (r["wish_id"], r["idx"]))
+        if r["wish_id"] not in stuck:
+            stuck.append(r["wish_id"])
+    for wish_id in {r["wish_id"] for r in stuck_picks}:
+        _finish_if_settled(conn, wish_id)
     conn.commit()
     return stuck
 
@@ -164,19 +183,88 @@ def get(conn: sqlite3.Connection, wish_id: int) -> sqlite3.Row | None:
     return conn.execute("SELECT * FROM wishes WHERE id = ?", (wish_id,)).fetchone()
 
 
+def picked(conn: sqlite3.Connection, wish_id: int) -> list[int]:
+    """1-based option indexes picked so far for a wish (falls back to legacy `chosen` column)."""
+    setup(conn)
+    idxs = [r["idx"] for r in conn.execute(
+        "SELECT idx FROM wish_picks WHERE wish_id = ? ORDER BY idx", (wish_id,))]
+    if idxs:
+        return idxs
+    row = conn.execute("SELECT chosen FROM wishes WHERE id = ?", (wish_id,)).fetchone()
+    return [row["chosen"]] if row and row["chosen"] and row["chosen"] > 0 else []
+
+
+def _finish_if_settled(conn: sqlite3.Connection, wish_id: int) -> None:
+    """Once no more picks can be made (status = 'chosen') and every pick has finished, settle the wish."""
+    row = conn.execute("SELECT status FROM wishes WHERE id = ?", (wish_id,)).fetchone()
+    if not row or row["status"] != "chosen":
+        return
+    picks = conn.execute("SELECT status, note FROM wish_picks WHERE wish_id = ?", (wish_id,)).fetchall()
+    if not picks or any(p["status"] in ("chosen", "drafting") for p in picks):
+        return
+    if any(p["status"] == "done" for p in picks):
+        conn.execute("UPDATE wishes SET status = 'done' WHERE id = ? AND status = 'chosen'", (wish_id,))
+    else:
+        note = next((p["note"] for p in picks if p["note"]), "failed")
+        conn.execute("UPDATE wishes SET status = 'failed', note = ? WHERE id = ? AND status = 'chosen'",
+                     (note, wish_id))
+
+
 def choose(conn: sqlite3.Connection, wish_id: int, index: int) -> bool:
-    """The owner's tap on option `index` (1-based; 0 = none of them). False if the wish was already settled
-    (a second tap, or two taps at once: only the first one counts)."""
-    row = get(conn, wish_id)
-    if not row or row["status"] != "offered":
-        return False
-    if not 0 <= index <= len(json.loads(row["options"] or "[]")):
-        return False
-    status, note = ("done", "none chosen") if index == 0 else ("chosen", None)
-    cur = conn.execute("UPDATE wishes SET status = ?, chosen = ?, note = ? WHERE id = ? AND status = 'offered'",
-                       (status, index, note, wish_id))
-    conn.commit()
-    return cur.rowcount == 1
+    """The owner's tap on option `index` (1-based; 0 = done / none of them).
+    Multi-pick: each new number is recorded while the wish stays 'offered' until all options are picked
+    or 0 is tapped. Repeat taps on the same number and taps after settling return False."""
+    setup(conn)
+    own_tx = not conn.in_transaction
+    if own_tx:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute("SELECT * FROM wishes WHERE id = ?", (wish_id,)).fetchone()
+        if not row or row["status"] != "offered":
+            if own_tx:
+                conn.rollback()
+            return False
+        n = len(json.loads(row["options"] or "[]"))
+        if not 0 <= index <= n:
+            if own_tx:
+                conn.rollback()
+            return False
+        if index == 0:
+            picks = conn.execute("SELECT status, note FROM wish_picks WHERE wish_id = ?", (wish_id,)).fetchall()
+            if not picks:
+                cur = conn.execute(
+                    "UPDATE wishes SET status = 'done', chosen = 0, note = 'none chosen' "
+                    "WHERE id = ? AND status = 'offered'", (wish_id,))
+            elif any(p["status"] in ("chosen", "drafting") for p in picks):
+                cur = conn.execute(
+                    "UPDATE wishes SET status = 'chosen' WHERE id = ? AND status = 'offered'", (wish_id,))
+            elif any(p["status"] == "done" for p in picks):
+                cur = conn.execute(
+                    "UPDATE wishes SET status = 'done' WHERE id = ? AND status = 'offered'", (wish_id,))
+            else:
+                note = next((p["note"] for p in picks if p["note"]), "failed")
+                cur = conn.execute(
+                    "UPDATE wishes SET status = 'failed', note = ? WHERE id = ? AND status = 'offered'",
+                    (note, wish_id))
+            conn.commit()
+            return cur.rowcount == 1
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO wish_picks (wish_id, idx, status) VALUES (?, ?, 'chosen')",
+            (wish_id, index))
+        if cur.rowcount != 1:
+            if own_tx:
+                conn.rollback()
+            return False
+        count = conn.execute("SELECT COUNT(*) FROM wish_picks WHERE wish_id = ?", (wish_id,)).fetchone()[0]
+        new_status = "chosen" if count >= n else "offered"
+        conn.execute("UPDATE wishes SET status = ?, chosen = ? WHERE id = ? AND status = 'offered'",
+                     (new_status, index, wish_id))
+        conn.commit()
+        return True
+    except Exception:
+        if own_tx:
+            conn.rollback()
+        raise
 
 
 # ---- finding it ------------------------------------------------------------------------------------------
@@ -193,6 +281,17 @@ def search_query(text: str) -> str:
             rest = rx.sub(" ", rest)
     words = [w for w in re.findall(r"[\w&'’.-]+", _plain(rest)) if len(w) > 1 and w not in FILLER and not w.isdigit()]
     return " ".join(k for k in keywords + words if k)[:120]
+
+
+def search_queries(text: str) -> list[str]:
+    """Queries to try on dm.de: the raw typed text first, then the Vietnamese->German translation as fallback."""
+    raw = " ".join((text or "").split())[:120]
+    translated = search_query(text)
+    queries: list[str] = []
+    for q in (raw, translated):
+        if q and all(q.lower() != prev.lower() for prev in queries):
+            queries.append(q)
+    return queries
 
 
 def terms(text: str) -> tuple[list[re.Pattern], list[str]]:
@@ -269,43 +368,56 @@ def find(conn: sqlite3.Connection, cfg: dict, text: str, since: str, check=None,
         return result
     first = result
     dan, ean = result.get("link_dan"), result.get("link_ean")
-    query = dan or ean or search_query(text)
-    if not query:
+    queries = [dan or ean] if (dan or ean) else search_queries(text)
+    if not queries:
         return result
-    try:
-        rows = live(query)
-    except Exception as err:
-        print(f"! dm search «{query}»: {err}", file=sys.stderr)
-        if "options" in first:
-            return first
-        busy = "429" in str(err)
-        return {"none": result["none"].rstrip(".") + (". Tìm trực tiếp trên dm bị giới hạn tạm thời, hãy thử lại sau vài phút."
-                                                      if busy else ". Tìm trực tiếp trên dm cũng lỗi.")}
-    if dan:
-        rows = [r for r in rows if str(r.get("product_id")) == str(dan)]
-    elif ean:
-        rows = [r for r in rows if str(r.get("gtin") or "").lstrip("0") == ean]
-    if rows and not (dan or ean):  # the search spans all of dm (make-up, eye drops...): keep what the wish asks for
-        patterns, words = terms(text)
-        kept: list[str] = []
-        for w in words:  # a typed word that fits none of them ("thử", a typo) is not required, as in _find
-            if any(matches(r, patterns, kept + [w]) for r in rows):
-                kept.append(w)
-        rows = [r for r in rows if matches(r, patterns, kept)]
-    if not rows:
-        if "options" in first:
-            return first
-        return {"none": result["none"].rstrip(".") + ". Đã tìm trực tiếp trên dm.de nhưng cũng không có."}
-    db.upsert_products(conn, rows)
-    print(f"wish: dm search «{query}» added {len(rows)} products to the catalogue", file=sys.stderr)
-    again = _find(conn, cfg, text, since, check)
-    if "none" in again:
-        if "options" in first:  # the live rows did not help: the catalogue's near matches still stand
-            return first
-        again["none"] = again["none"].rstrip(".") + ". Đã tìm trực tiếp trên dm.de."
-    else:
-        again["live"] = True
-    return again
+    last_none = None
+    best_near = None
+    for query in queries:
+        try:
+            rows = live(query)
+        except Exception as err:
+            print(f"! dm search «{query}»: {err}", file=sys.stderr)
+            if best_near is not None:
+                return best_near
+            if "options" in first:
+                return first
+            busy = "429" in str(err)
+            return {"none": result["none"].rstrip(".") + (
+                ". Tìm trực tiếp trên dm bị giới hạn tạm thời, hãy thử lại sau vài phút."
+                if busy else ". Tìm trực tiếp trên dm cũng lỗi.")}
+        if dan:
+            rows = [r for r in rows if str(r.get("product_id")) == str(dan)]
+        elif ean:
+            rows = [r for r in rows if str(r.get("gtin") or "").lstrip("0") == ean]
+        elif rows:  # the search spans all of dm (make-up, eye drops...): keep what the wish asks for
+            patterns, words = terms(text)
+            kept: list[str] = []
+            for w in words:  # a typed word that fits none of them ("thử", a typo) is not required, as in _find
+                if any(matches(r, patterns, kept + [w]) for r in rows):
+                    kept.append(w)
+            rows = [r for r in rows if matches(r, patterns, kept)]
+        if not rows:
+            continue
+        db.upsert_products(conn, rows)
+        print(f"wish: dm search «{query}» added {len(rows)} products to the catalogue", file=sys.stderr)
+        again = _find(conn, cfg, text, since, check)
+        if "none" not in again:
+            again["live"] = True
+            again_dropped = any(p.get("ignored") for p in again.get("options", []))
+            if not again_dropped:
+                return again
+            best_near = again
+            continue
+        last_none = again
+    if best_near is not None:
+        return best_near
+    if "options" in first:  # the live rows did not help: the catalogue's near matches still stand
+        return first
+    if last_none is not None:
+        last_none["none"] = last_none["none"].rstrip(".") + ". Đã tìm trực tiếp trên dm.de."
+        return last_none
+    return {"none": result["none"].rstrip(".") + ". Đã tìm trực tiếp trên dm.de nhưng cũng không có."}
 
 
 def _find(conn: sqlite3.Connection, cfg: dict, text: str, since: str, check=None) -> dict:
@@ -343,6 +455,8 @@ def _find(conn: sqlite3.Connection, cfg: dict, text: str, since: str, check=None
                 ignored.append(w)
         words = kept
         if not patterns and not words:
+            if ignored:
+                return {"none": "không có sản phẩm nào trong kho khớp với yêu cầu"}
             return {"none": "chưa hiểu yêu cầu, thử gõ tên hãng hoặc loại, vd: «kem tay vani», «Gliss»"}
         found = [p for p in all_rows if matches(p, patterns, words)]
         if not found:
@@ -475,14 +589,26 @@ def option_line(i: int, p: dict) -> str:
             f"{rating}{more} · [{p['store']}](<{p.get('product_url') or ''}>){tail}")
 
 
-def offer_components(wish_id: int, n: int, chosen: int | None = None) -> list[dict]:
+def offer_components(wish_id: int, n: int, chosen: int | None = None,
+                     picked: list[int] | set[int] | None = None, done: bool = False) -> list[dict]:
     from babebasket import buttons
 
-    done = chosen is not None
+    if picked is None:
+        if chosen is not None:
+            done = True
+            picked_set = {chosen} if chosen > 0 else set()
+        else:
+            picked_set = set()
+    else:
+        picked_set = set(picked)
     row = [buttons._button(str(i), buttons._id(buttons.ASK, wish_id, "pick", str(i)),
-                           buttons.GREEN if chosen == i else buttons.BLUE, None, done) for i in range(1, n + 1)]
-    row.append(buttons._button("Không cái nào", buttons._id(buttons.ASK, wish_id, "pick", "0"),
-                               buttons.RED if chosen == 0 else buttons.GREY, None, done))
+                           buttons.GREEN if i in picked_set else buttons.BLUE,
+                           "✅" if i in picked_set else None, done or i in picked_set)
+           for i in range(1, n + 1)]
+    end_label = "Xong" if picked_set else "Không cái nào"
+    end_style = buttons.RED if (done and not picked_set) else buttons.GREY
+    row.append(buttons._button(end_label, buttons._id(buttons.ASK, wish_id, "pick", "0"),
+                               end_style, None, done))
     return buttons._rows(row)
 
 
@@ -553,7 +679,7 @@ def _answer(conn: sqlite3.Connection, row, thread: str, since: str, cfg: dict, s
         conn.execute("UPDATE wishes SET status = 'offered', options = ? WHERE id = ?",
                      (json.dumps(options, ensure_ascii=False), row["id"]))
         conn.commit()
-        message = send(thread, {"content": (f"{head}\n" + "\n".join(lines))[:1950] + "\nBấm số để làm bài:",
+        message = send(thread, {"content": (f"{head}\n" + "\n".join(lines))[:1930] + "\nBấm số để làm bài (có thể chọn nhiều):",
                                 "components": offer_components(row["id"], len(options)),
                                 "allowed_mentions": {"parse": []}, "flags": 4})  # 4 = no link previews
         conn.execute("UPDATE wishes SET message_id = ? WHERE id = ?", (message["id"], row["id"]))
@@ -567,45 +693,77 @@ def _answer(conn: sqlite3.Connection, row, thread: str, since: str, cfg: dict, s
     return 1
 
 
+def _claim_pick(conn: sqlite3.Connection, wish_id: int, idx: int) -> bool:
+    cur = conn.execute(
+        "UPDATE wish_picks SET status = 'drafting', claimed_at = ? "
+        "WHERE wish_id = ? AND idx = ? AND status = 'chosen'",
+        (db.now(), wish_id, idx))
+    conn.commit()
+    return cur.rowcount == 1
+
+
 def make_chosen(conn: sqlite3.Connection, cfg: dict, make_draft, send=None) -> list[int]:
     """Draft every chosen option (the caller posts the cards). Returns the new draft ids."""
     from babebasket import discord, usage
 
     setup(conn)
+    # Seed wish_picks for legacy rows marked 'chosen' directly on wishes.
+    conn.execute(
+        "INSERT OR IGNORE INTO wish_picks (wish_id, idx, status) "
+        "SELECT id, chosen, 'chosen' FROM wishes "
+        "WHERE status = 'chosen' AND chosen IS NOT NULL AND chosen > 0 "
+        "AND NOT EXISTS (SELECT 1 FROM wish_picks WHERE wish_id = wishes.id)"
+    )
+    conn.commit()
     send = send or discord._send
     thread = str(cfg.get("discord", {}).get("wish_thread_id") or "")
     new_ids = []
-    for row in conn.execute("SELECT * FROM wishes WHERE status = 'chosen' ORDER BY id").fetchall():
-        if not _claim(conn, row["id"], "chosen", "drafting"):
+    rows = conn.execute(
+        "SELECT p.wish_id, p.idx, w.text, w.options FROM wish_picks p "
+        "JOIN wishes w ON w.id = p.wish_id "
+        "WHERE p.status = 'chosen' ORDER BY p.wish_id, p.idx"
+    ).fetchall()
+    for row in rows:
+        wish_id, idx = row["wish_id"], row["idx"]
+        if not _claim_pick(conn, wish_id, idx):
             continue
         try:
-            product = json.loads(row["options"])[row["chosen"] - 1]
+            product = json.loads(row["options"])[idx - 1]
             payload = make_draft(product, cfg)
         except Exception as err:
             usage.flush(conn, None)
-            print(f"! wish #{row['id']}: {err}", file=sys.stderr)
-            conn.execute("UPDATE wishes SET status = 'failed', note = ? WHERE id = ?", (str(err)[:300], row["id"]))
+            print(f"! wish #{wish_id} option {idx}: {err}", file=sys.stderr)
+            conn.execute("UPDATE wish_picks SET status = 'failed', note = ? WHERE wish_id = ? AND idx = ?",
+                         (str(err)[:300], wish_id, idx))
+            _finish_if_settled(conn, wish_id)
             conn.commit()
             if thread:
-                _notice(send, thread, f"⚠️ Không làm được bài cho yêu cầu «{row['text'][:80]}»: {str(err)[:150]}. "
-                                      "Hãy gửi lại yêu cầu.")
+                _notice(send, thread, f"⚠️ Không làm được bài cho yêu cầu «{row['text'][:80]}» (lựa chọn {idx}): "
+                                      f"{str(err)[:150]}. Hãy gửi lại yêu cầu.")
             continue
-        payload["wish"] = {"id": row["id"], "text": row["text"]}
+        payload["wish"] = {"id": wish_id, "text": row["text"]}
         draft_id = db.add_draft(conn, product["store"], product["product_id"], payload)
         usage.flush(conn, draft_id)
-        conn.execute("UPDATE wishes SET status = 'done', draft_id = ? WHERE id = ?", (draft_id, row["id"]))
+        conn.execute("UPDATE wish_picks SET status = 'done', draft_id = ? WHERE wish_id = ? AND idx = ?",
+                     (draft_id, wish_id, idx))
+        conn.execute("UPDATE wishes SET draft_id = ? WHERE id = ?", (draft_id, wish_id))
+        _finish_if_settled(conn, wish_id)
         conn.commit()
         new_ids.append(draft_id)
-        print(f"draft #{draft_id}: wish #{row['id']} {product.get('brand')} · {(product.get('name') or '')[:50]}")
+        print(f"draft #{draft_id}: wish #{wish_id} {product.get('brand')} · {(product.get('name') or '')[:50]}")
     return new_ids
 
 
-def panel_card() -> dict:
+def ask_components() -> list[dict]:
     from babebasket import buttons
 
+    return buttons._rows([buttons._button("Tôi muốn sản phẩm…", buttons._id(buttons.ASK, 0, "open"),
+                                          buttons.BLUE, "🔎")])
+
+
+def panel_card() -> dict:
     return {"content": ("🔎 **Yêu cầu sản phẩm**\nMuốn đăng sản phẩm khác danh sách hôm nay? Bấm nút dưới, gõ tên "
                         "hãng, loại hoặc mùi (vd: «kem tay vani», «Gliss», «dầu gội tóc xoăn») hoặc dán link dm / "
                         "Rossmann. Khoảng 1 phút sau sẽ có tối đa 3 lựa chọn ngay trong bài này."),
-            "components": buttons._rows([buttons._button("Tôi muốn sản phẩm…", buttons._id(buttons.ASK, 0, "open"),
-                                                         buttons.BLUE, "🔎")]),
+            "components": ask_components(),
             "allowed_mentions": {"parse": []}}
