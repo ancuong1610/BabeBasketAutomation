@@ -342,7 +342,7 @@ def _wish_tap(conn, wish_id: int, action: str, value: str, data: dict,
 
 def _repost_tap(conn, repost_id: int, action: str, message_id: str) -> dict:
     """One tap on a daily repost suggestion card: "repost" -> queue a new draft, "skip" -> cooldown."""
-    from babebasket import repost
+    from babebasket import coupons, repost
 
     row = repost.get(conn, repost_id)
     if not row:
@@ -356,6 +356,10 @@ def _repost_tap(conn, repost_id: int, action: str, message_id: str) -> dict:
     else:
         return _only_you("Nút này không còn dùng được.")
     row = repost.get(conn, repost_id)
+    if row["message_id"] and str(row["message_id"]) == (coupons._kv(conn, "dashboard_post") or ""):
+        from babebasket import wishes
+
+        return {"type": 7, "data": {"components": wishes.ask_components() + repost.dashboard_rows(conn)}}
     return {"type": 7, "data": {"components": repost.suggestion_components(repost_id, row["status"])}}
 
 

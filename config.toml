@@ -147,13 +147,19 @@ max_per_post = 3         # first image + two typed edits
 # 🏪 k0 = in the store · 🎨 k1 = flat lay · 🤲 k3 = close-up hand · 🫧 k4 = texture
 default_style = "k0"
 backend = "gemini_web"    # needs `check` in the GUI session (LaunchAgent), never over SSH
+# gemini_web only: the scene is drawn while the caption card still waits (one draft per `check`, so the image is
+# ready when the caption is approved), and fallback cards of today are retried by themselves once Gemini is back.
+prefetch_max_tries = 2        # background attempts per draft
+prefetch_retry_minutes = 10   # wait between two background attempts of one draft
+auto_retry_max = 2            # automatic 🔄 per fallback card
+auto_retry_minutes = 20       # wait between two automatic 🔄 of one card
 
 [image.gemini_web]
 ratio = "3:4"            # Gemini has no 4:5; postimage crops 3:4 to 1080x1350
 timeout = 300            # seconds to wait for Gemini's image (180 timed out twice on 2026-12-09)
 daily_cap = 100          # Gemini images per day, across runs (~/.babebasket/gemini-daily-count.json); was 30
 mode = "images"          # "images" = Gemini's Images page (works since 2026-12-10); "chat" = the old Create-image tool
-refusal_pause_minutes = 120  # after 2 refusals in a row ("image tool unavailable") stop asking Gemini for this long
+refusal_pause_minutes = 45   # after 2 refusals in a row ("image tool unavailable") stop asking Gemini for this long; was 120
 min_gap = 5              # random pause between images, seconds
 max_gap = 10
 
@@ -211,3 +217,6 @@ enabled = true
 per_day = 3              # suggestions per day (raised up to 5 when today's shortlist has fewer than 3 drafts)
 min_days = 30            # minimum age of the last published post before it can be suggested again
 cooldown_days = 90       # days before a suggested, skipped or reposted product can be suggested again
+share = 0.33             # reposts are about this share of everything offered today (one in three; raise to 0.5 later)
+max_per_day = 4          # the overview post has room for 4 suggestion rows
+hot_weight = 2.0         # Threads likes/replies/reposts lift a product up to (1 + hot_weight)x in the ranking

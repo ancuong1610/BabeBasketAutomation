@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime as dt
 import fcntl
 import json
@@ -318,7 +319,13 @@ def build_image(payload: dict, out, cfg: dict, fetch_bytes=fetch_bytes, gen=None
     style = scene.resolve_style(cfg.get("image", {}), payload.get("style"))
     evidence = None
     payload.pop("image_note", None)
-    if ai and style == "k4":
+    prefetch = payload.get("prefetch")
+    use_prefetch = (ai and not feedback and payload.get("image_versions", 0) == 0
+                    and isinstance(prefetch, dict) and prefetch.get("style") == style
+                    and bool(prefetch.get("scene_path")) and Path(prefetch["scene_path"]).exists())
+    if feedback or payload.get("image_versions", 0) > 0:
+        payload.pop("prefetch", None)
+    if ai and style == "k4" and not use_prefetch:
         refs = payload.get("evidence") or {}
         for kind in ("texture", "swatch"):
             if url := refs.get(kind):
@@ -333,24 +340,40 @@ def build_image(payload: dict, out, cfg: dict, fetch_bytes=fetch_bytes, gen=None
                                      "(không để AI tự bịa).")
     source, base = "fallback", None
     facts = ""
-    if ai and describe:  # e.g. "opaque iridescent pink bottle": stops the model inventing clear plastic
-        facts = payload.get("packaging_facts") or describe(packshot, cfg)
-        payload["packaging_facts"] = facts
-    scent = scene.scent_props(product, payload.get("detail")) if ai and style == "k1" else []
-    extra = {k: v for k, v in (("feedback", feedback), ("previous", previous), ("facts", facts),
-                               ("evidence", evidence), ("scent", scent)) if v}
-    generated = gen(packshot, product, cfg, style=style, **extra) if ai else None
     payload.pop("fidelity", None)
-    if generated:
-        try:
-            base = Image.open(io.BytesIO(generated))
-            base.load()
-            source = "gemini"
-            if check:
-                payload["fidelity"] = check(packshot, generated, cfg, facts=facts, style=style, evidence=evidence)
-        except (UnidentifiedImageError, OSError) as err:
-            print(f"! scene was not an image for {product['product_id']}: {err}", file=sys.stderr)
-            base = None
+    if use_prefetch:
+        facts = prefetch.get("facts", "")
+        if facts:
+            payload["packaging_facts"] = facts
+        generated = Path(prefetch["scene_path"]).read_bytes()
+        if generated:
+            try:
+                base = Image.open(io.BytesIO(generated))
+                base.load()
+                source = "gemini"
+                if prefetch.get("fidelity") is not None:
+                    payload["fidelity"] = prefetch["fidelity"]
+            except (UnidentifiedImageError, OSError) as err:
+                print(f"! scene was not an image for {product['product_id']}: {err}", file=sys.stderr)
+                base = None
+    else:
+        if ai and describe:  # e.g. "opaque iridescent pink bottle": stops the model inventing clear plastic
+            facts = payload.get("packaging_facts") or describe(packshot, cfg)
+            payload["packaging_facts"] = facts
+        scent = scene.scent_props(product, payload.get("detail")) if ai and style == "k1" else []
+        extra = {k: v for k, v in (("feedback", feedback), ("previous", previous), ("facts", facts),
+                                   ("evidence", evidence), ("scent", scent)) if v}
+        generated = gen(packshot, product, cfg, style=style, **extra) if ai else None
+        if generated:
+            try:
+                base = Image.open(io.BytesIO(generated))
+                base.load()
+                source = "gemini"
+                if check:
+                    payload["fidelity"] = check(packshot, generated, cfg, facts=facts, style=style, evidence=evidence)
+            except (UnidentifiedImageError, OSError) as err:
+                print(f"! scene was not an image for {product['product_id']}: {err}", file=sys.stderr)
+                base = None
     if base is None:
         base = postimage.fallback_scene(packshot)
     if source == "gemini":
@@ -548,7 +571,7 @@ def sync_forum(cfg: dict, conn) -> None:
         db.set_payload(conn, row["id"], payload)
 
 
-def dashboard_text(conn, now: dt.datetime | None = None) -> str:
+def dashboard_text(conn, now: dt.datetime | None = None, extra: str = "") -> str:
     now = now or dt.datetime.now(dt.timezone.utc)
     count = {s: n for s, n in conn.execute("SELECT status, COUNT(*) FROM drafts GROUP BY status")}
     since = dt.datetime.combine(now.astimezone(schedule.TZ).date(), dt.time(0), schedule.TZ)
@@ -569,7 +592,8 @@ def dashboard_text(conn, now: dt.datetime | None = None) -> str:
     lines.append(f"✅ Đã đăng hôm nay: **{len(published)}**")
     if count.get("publish_failed"):
         lines.append(f"⚠️ Lỗi đăng: **{count['publish_failed']}**")
-    return "\n".join(lines)[:2000]
+    body = "\n".join(lines)
+    return (body[:2000 - len(extra) - 2] + "\n\n" + extra) if extra else body[:2000]
 
 
 def forum_shortcuts(overview_post: str | None, wish_thread: str | None) -> str:
@@ -585,8 +609,9 @@ def update_dashboard(cfg: dict, conn) -> None:
     forum = forum_id(cfg)
     if not forum:
         return
-    text = dashboard_text(conn)
-    components = wishes.ask_components()
+    section = repost.dashboard_lines(conn)
+    text = dashboard_text(conn, extra=section)
+    components = wishes.ask_components() + repost.dashboard_rows(conn)
     # Include components in the cached state so an existing overview post gets the button on the next check.
     wish_thread = cfg["discord"].get("wish_thread_id")
     post = coupons._kv(conn, "dashboard_post")
@@ -776,6 +801,7 @@ def replace_source(conn, draft_id: int, url: str, text: str = "", fetch=None) ->
     target["image_url"] = out.resolve().as_uri()
     target["source_replaced_from"] = url.split("?")[0]
     payload.pop("packaging_facts", None)  # facts described the old photo
+    payload.pop("prefetch", None)         # prefetched scene used the old photo
     payload["photo_received"] = True
     db.set_payload(conn, draft_id, payload)
     return ("dầu xả" if to_pair else "dầu gội") if product.get("pair") else ""
@@ -1401,6 +1427,106 @@ def cmd_images(cfg: dict, conn) -> None:
             send_image_card(cfg, conn, row, json.loads(row["payload"]), ai=True)
         except Exception as err:  # one bad image must not block the others; retried on the next check
             print(f"! image for draft #{row['id']}: {err}", file=sys.stderr)
+
+
+def prefetch_images(cfg: dict, conn) -> int | None:
+    """Pre-generate ONE AI scene for the oldest waiting caption card while it awaits approval (gemini_web only)."""
+    from babebasket import gemini_web
+
+    ic = cfg.get("image", {})
+    if not ic.get("enabled", True) or ic.get("backend") != "gemini_web":
+        return None
+    if gemini_web.paused() > 0 or db.drafts(conn, "approved") or ai_daily_left(cfg, conn) <= 0:
+        return None
+    max_tries = int(ic.get("prefetch_max_tries", 2))
+    retry_minutes = float(ic.get("prefetch_retry_minutes", 10))
+    now_dt = dt.datetime.fromisoformat(db.now())
+    for row in db.drafts(conn, "pending"):
+        payload = json.loads(row["payload"])
+        if not (payload.get("product") or {}).get("image_url"):
+            continue
+        if payload.get("prefetch"):
+            continue
+        if payload.get("prefetch_tries", 0) >= max_tries:
+            continue
+        if prefetch_at := payload.get("prefetch_at"):
+            if now_dt < dt.datetime.fromisoformat(prefetch_at) + dt.timedelta(minutes=retry_minutes):
+                continue
+        draft_id = row["id"]
+        style = scene.resolve_style(ic, payload.get("style"))
+        if style == "k4":  # texture images need the shop's evidence photos, picked only after approval
+            continue
+        payload_copy = copy.deepcopy(payload)
+        payload_copy["style"] = style
+        try:
+            build_image(payload_copy, DATA / "images" / f"prefetch-{draft_id}.jpg", cfg, ai=True)
+            if payload_copy.get("image_source") == "gemini":
+                payload["prefetch"] = {
+                    "style": payload_copy["style"],
+                    "scene_path": payload_copy["scene_path"],
+                    "facts": payload_copy.get("packaging_facts", ""),
+                    "fidelity": payload_copy.get("fidelity"),
+                    "at": db.now(),
+                }
+                if (payload["product"].get("variants") and "variant_states" not in payload
+                        and not payload.get("variant_pages")):
+                    pages = make_variant_pages(cfg, payload, draft_id, ai=True, conn=conn, reserve=1)
+                    payload["variant_pages"] = pages
+                    if pages:
+                        payload["supporting"] = pages + [u for u in payload.get("supporting") or [] if u not in pages]
+        except Exception as err:
+            print(f"! prefetch for draft #{draft_id}: {err}", file=sys.stderr)
+        payload["prefetch_tries"] = payload.get("prefetch_tries", 0) + 1
+        payload["prefetch_at"] = db.now()
+        db.set_payload(conn, draft_id, payload)
+        usage.flush(conn, draft_id)
+        print(f"draft #{draft_id}: prefetch ({'ok' if payload.get('prefetch') else 'failed'})")
+        return draft_id
+    return None
+
+
+def auto_retry_fallbacks(cfg: dict, conn) -> int | None:
+    """Queue ONE automatic 🔄 retry for a fallback image card from today once Gemini is no longer paused."""
+    from babebasket import gemini_web
+
+    ic = cfg.get("image", {})
+    if gemini_web.paused() > 0 or ai_daily_left(cfg, conn) <= 0:
+        return None
+    max_retries = int(ic.get("auto_retry_max", 2))
+    retry_minutes = float(ic.get("auto_retry_minutes", 20))
+    today_start = berlin_midnight_utc()
+    now_iso = db.now()
+    now_dt = dt.datetime.fromisoformat(now_iso)
+    for row in db.drafts(conn, "image_pending"):
+        if row["created_at"] < today_start:
+            continue
+        payload = json.loads(row["payload"])
+        if payload.get("image_source") != "fallback":
+            continue
+        message_id = payload.get("image_message_id")
+        if not message_id:
+            continue
+        draft_id = row["id"]
+        if ai_tries_left(cfg, conn, draft_id) <= 0:
+            continue
+        if payload.get("auto_retries", 0) >= max_retries:
+            continue
+        if auto_retry_at := payload.get("auto_retry_at"):
+            if now_dt < dt.datetime.fromisoformat(auto_retry_at) + dt.timedelta(minutes=retry_minutes):
+                continue
+        if buttons.pending_note(conn, message_id, payload.get("note_seen")):
+            continue
+        st = buttons.state(conn, message_id)
+        if not st or st.get("decision"):
+            continue
+        st["note"] = {"id": (st.get("note") or {}).get("id", 0) + 1, "kind": "retry", "text": ""}
+        buttons._save(conn, message_id, st)
+        payload["auto_retries"] = payload.get("auto_retries", 0) + 1
+        payload["auto_retry_at"] = now_iso
+        db.set_payload(conn, draft_id, payload)
+        print(f"draft #{draft_id}: auto-retry queued ({payload['auto_retries']}/{max_retries})")
+        return draft_id
+    return None
 
 
 def photo_set_command(message: dict, *, in_thread: bool = False) -> tuple[str, int | str | None] | None:
@@ -2208,13 +2334,17 @@ def main(argv: list[str] | None = None) -> int:
         try:                              # 🔁 old published posts offered for reposting
             berlin_now = dt.datetime.now(schedule.TZ)
             if not daily_running() and (berlin_now.hour >= 8 or repost.fresh_drafts_today(conn, berlin_now) > 0):
-                repost.offer(conn, cfg, now=berlin_now)
+                repost.refresh_stats(conn, cfg)
+                from babebasket import coupons
+
+                repost.offer(conn, cfg, now=berlin_now, to_overview=bool(coupons._kv(conn, "dashboard_post")))
             if repost.make_chosen(conn, cfg, make_draft):
                 cmd_post(cfg, conn)
         except Exception as err:
             print(f"! repost: {err}", file=sys.stderr)
         cmd_publish(cfg, conn)
-        for step in (sweep_notices, partial(sync_forum, cfg), partial(update_dashboard, cfg)):
+        for step in (sweep_notices, partial(sync_forum, cfg), partial(update_dashboard, cfg),
+                     partial(prefetch_images, cfg), partial(auto_retry_fallbacks, cfg)):
             try:  # tidy-up only: never fail the run
                 step(conn)
             except Exception as err:

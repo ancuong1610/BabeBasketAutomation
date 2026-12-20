@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import sqlite3
 import sys
 from typing import Callable
@@ -25,6 +26,12 @@ DEFAULTS = {
     "per_day": 3,
     "min_days": 30,
     "cooldown_days": 90,
+    "share": 0,               # >0: reposts are about this share of everything offered today (0.33 = one in three)
+    "max_per_day": 4,         # the overview post has room for 4 suggestion rows
+    "hot_weight": 2.0,        # how strongly Threads engagement lifts a product in the ranking
+    "stats_min_hours": 24,    # read a post's numbers only after it is this old
+    "stats_refresh_hours": 22,
+    "stats_per_run": 10,
 }
 
 SCHEMA = """
@@ -43,6 +50,15 @@ CREATE TABLE IF NOT EXISTS reposts (
     decided_at TEXT,
     claimed_at TEXT,
     note TEXT
+);
+CREATE TABLE IF NOT EXISTS post_stats (
+    draft_id INTEGER PRIMARY KEY,
+    views INTEGER NOT NULL DEFAULT 0,
+    likes INTEGER NOT NULL DEFAULT 0,
+    replies INTEGER NOT NULL DEFAULT 0,
+    reposts INTEGER NOT NULL DEFAULT 0,
+    quotes INTEGER NOT NULL DEFAULT 0,
+    fetched_at TEXT NOT NULL
 );
 """
 
@@ -109,6 +125,67 @@ def _published_at(row: sqlite3.Row, payload: dict) -> dt.datetime:
             except ValueError:
                 pass
     return _as_utc(None)
+
+
+def engagement(stats: dict | None) -> float:
+    """One number for "how hot was this post": likes and conversation count far more than views."""
+    if not stats:
+        return 0.0
+    return (stats.get("views", 0) / 100 + 3 * stats.get("likes", 0)
+            + 5 * (stats.get("replies", 0) + stats.get("reposts", 0) + stats.get("quotes", 0)))
+
+
+def _stats_map(conn: sqlite3.Connection) -> dict[int, dict]:
+    return {r["draft_id"]: dict(r) for r in conn.execute("SELECT * FROM post_stats").fetchall()}
+
+
+def stats_line(stats: dict | None) -> str:
+    if not stats or not engagement(stats):
+        return ""
+    return (f"🔥 {stats.get('views', 0)} lượt xem · {stats.get('likes', 0)}❤ · "
+            f"{stats.get('replies', 0) + stats.get('reposts', 0) + stats.get('quotes', 0)}💬")
+
+
+def refresh_stats(conn: sqlite3.Connection, cfg: dict, fetch=None, now: dt.datetime | str | None = None) -> int:
+    """Read the Threads numbers of published posts (oldest reading first, a few per run). Returns how many were read."""
+    setup(conn)
+    rcfg = _cfg(cfg)
+    now_utc = _as_utc(now)
+    if fetch is None:
+        from babebasket import threads
+
+        fetch = threads.insights
+    min_age = now_utc - dt.timedelta(hours=float(rcfg["stats_min_hours"]))
+    stale = _iso(now_utc - dt.timedelta(hours=float(rcfg["stats_refresh_hours"])))
+    rows = conn.execute(
+        "SELECT d.id, d.created_at, d.decided_at, d.payload FROM drafts d LEFT JOIN post_stats s ON s.draft_id = d.id "
+        "WHERE d.status = 'published' AND (s.fetched_at IS NULL OR s.fetched_at < ?) "
+        "ORDER BY coalesce(s.fetched_at, ''), d.id DESC", (stale,)).fetchall()
+    read = errors = 0
+    for row in rows:
+        if read >= int(rcfg["stats_per_run"]) or errors >= 3:
+            break
+        try:
+            payload = json.loads(row["payload"])
+        except (ValueError, TypeError):
+            continue
+        media = ((payload.get("posted") or {}).get("threads") or {}).get("id")
+        if not media or _published_at(row, payload) > min_age:
+            continue
+        try:
+            got = fetch(str(media))
+        except Exception as err:  # deleted post or no permission: look again tomorrow
+            print(f"! stats #{row['id']}: {str(err)[:120]}", file=sys.stderr)
+            got = {}
+            errors += 1
+        conn.execute(
+            "INSERT OR REPLACE INTO post_stats (draft_id, views, likes, replies, reposts, quotes, fetched_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (row["id"], got.get("views", 0), got.get("likes", 0), got.get("replies", 0), got.get("reposts", 0),
+             got.get("quotes", 0), _iso(now_utc)))
+        conn.commit()
+        read += 1
+    return read
 
 
 def fresh_drafts_today(conn: sqlite3.Connection, now: dt.datetime | str | None = None) -> int:
@@ -252,6 +329,15 @@ def candidates(conn: sqlite3.Connection, cfg: dict, now: dt.datetime | str | Non
         item["last_published_at"] = _iso(pub_at)
         scored.append(item)
 
+    stats = _stats_map(conn)
+    for item in scored:
+        item["stats"] = stats.get(item["repost_of"])
+    top = max((engagement(i["stats"]) for i in scored), default=0.0)
+    if top > 0:  # a post people reacted to ranks higher: up to (1 + hot_weight)x for the hottest
+        for item in scored:
+            eng = engagement(item["stats"])
+            item["score"] = round(item["score"] * (1 + float(rcfg["hot_weight"]) * eng / top), 4)
+            item["hot"] = eng >= 0.5 * top
     scored.sort(key=lambda x: x["score"], reverse=True)
 
     # 4. Line repeat rule + safety & dm in-store stock check.
@@ -366,6 +452,44 @@ def suggestion_card(repost_id: int, product: dict, source_draft_id: int, last_pu
     }
 
 
+def dashboard_lines(conn: sqlite3.Connection) -> str:
+    """The open suggestions for the overview post, numbered like their buttons."""
+    rows = _open_rows(conn)
+    if not rows:
+        return ""
+    lines = ["🔁 **Gợi ý đăng lại** (bài đã đăng lâu, bài hot xếp trước)"]
+    for n, row in enumerate(rows, 1):
+        product = json.loads(row["product"])
+        name = f"{product.get('brand') or ''} {product.get('name') or ''}".strip()[:46]
+        rating = (f"{product['rating']:.1f}★ ({product['review_count']})"
+                  if product.get("review_count") and product.get("rating") is not None else "chưa có đánh giá")
+        price = f"€{product['price_eur']:.2f}" if product.get("price_eur") is not None else "?"
+        hot = stats_line(product.get("stats"))
+        lines.append(f"{n}. **{name}** · {price} · {rating}" + (f" · {hot}" if hot else "")
+                     + f" · đăng {format_ddmm(row['last_published_at'])}")
+    return "\n".join(lines)
+
+
+def _open_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    setup(conn)
+    post = coupons._kv(conn, "dashboard_post")
+    if not post:
+        return []
+    rows = conn.execute("SELECT * FROM reposts WHERE status = 'offered' AND message_id = ? ORDER BY id DESC LIMIT 4",
+                        (str(post),)).fetchall()
+    return list(reversed(rows))
+
+
+def dashboard_rows(conn: sqlite3.Connection) -> list[dict]:
+    """One row of buttons per open suggestion: 🔁 Đăng lại n · Bỏ qua n."""
+    from babebasket import buttons
+
+    return buttons._rows(*[
+        [buttons._button(f"Đăng lại {n}", buttons._id(buttons.REPOST, row["id"], "repost"), buttons.GREEN, "🔁"),
+         buttons._button(f"Bỏ qua {n}", buttons._id(buttons.REPOST, row["id"], "skip"), buttons.GREY)]
+        for n, row in enumerate(_open_rows(conn), 1)])
+
+
 def _unarchive(thread: str) -> None:
     from babebasket import discord
 
@@ -423,7 +547,7 @@ def _release_offer_day(conn: sqlite3.Connection, berlin_day: str) -> None:
 
 
 def offer(conn: sqlite3.Connection, cfg: dict, now: dt.datetime | str | None = None,
-          send=None, unarchive=None, create_post=None, check=None) -> int:
+          send=None, unarchive=None, create_post=None, check=None, to_overview: bool = False) -> int:
     """Once per Berlin day, post up to [repost] per_day suggestion cards. Returns how many were posted."""
     from babebasket import discord
 
@@ -440,7 +564,13 @@ def offer(conn: sqlite3.Connection, cfg: dict, now: dt.datetime | str | None = N
     try:
         per_day = int(rcfg.get("per_day", 3))
         fresh = fresh_drafts_today(conn, now_utc)
-        if fresh < 3:
+        share = float(rcfg.get("share") or 0)
+        if 0 < share < 1:  # reposts are about `share` of everything offered: fresh * share / (1 - share)
+            cap = int(rcfg["max_per_day"])
+            per_day = min(cap, max(1, math.ceil(fresh * share / (1 - share))))
+            if fresh < 3:  # the pool of new products is running dry: lean on old posts
+                per_day = min(cap, per_day + (3 - fresh))
+        elif fresh < 3:
             per_day = min(5, per_day + (3 - fresh))
         if per_day <= 0:
             return 0
@@ -457,14 +587,20 @@ def offer(conn: sqlite3.Connection, cfg: dict, now: dt.datetime | str | None = N
         if not picks:
             return 0
 
-        if send is None:
-            create_post = create_post or discord.create_post
-            unarchive = unarchive or _unarchive
-            send = discord._send
-        target = _target_channel(conn, cfg, create_post=create_post, unarchive=unarchive)
-        if not target:
+        overview = coupons._kv(conn, "dashboard_post") if to_overview else None
+        if to_overview and not overview:
             _release_offer_day(conn, berlin_day)
             return 0
+        target = None
+        if not to_overview:
+            if send is None:
+                create_post = create_post or discord.create_post
+                unarchive = unarchive or _unarchive
+                send = discord._send
+            target = _target_channel(conn, cfg, create_post=create_post, unarchive=unarchive)
+            if not target:
+                _release_offer_day(conn, berlin_day)
+                return 0
 
         ts = _iso(now_utc)
         for item in picks:
@@ -479,6 +615,12 @@ def offer(conn: sqlite3.Connection, cfg: dict, now: dt.datetime | str | None = N
             )
             conn.commit()
             repost_id = cur.lastrowid
+            if to_overview:  # the suggestion lives in the pinned overview post, which the next check redraws
+                conn.execute("UPDATE reposts SET message_id = ? WHERE id = ?", (str(overview), repost_id))
+                conn.commit()
+                sent_count += 1
+                print(f"repost #{repost_id}: offered #{source_id} {item.get('brand')} · {(item.get('name') or '')[:45]}")
+                continue
             card = suggestion_card(repost_id, item, source_id, last_pub)
             try:
                 msg = send(target, card)

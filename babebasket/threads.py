@@ -101,6 +101,17 @@ def reply(media_id: str, text: str, wait_s: int = 60) -> dict:
     return {"id": request_json(_url(f"{uid}/threads_publish", creation_id=container), method="POST", retries=0)["id"]}
 
 
+def insights(media_id: str) -> dict:
+    """Lifetime numbers of one post: views, likes, replies, reposts, quotes (needs threads_manage_insights)."""
+    data = request_json(_url(f"{media_id}/insights", metric="views,likes,replies,reposts,quotes")).get("data") or []
+    out = {}
+    for item in data:
+        value = ((item.get("values") or [{}])[0].get("value")
+                 if item.get("values") else (item.get("total_value") or {}).get("value"))
+        out[item.get("name")] = int(value or 0)
+    return out
+
+
 def _save(access_token: str, source: str, expires_in=None) -> None:
     TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
     TOKEN_FILE.write_text(json.dumps({

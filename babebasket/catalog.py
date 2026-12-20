@@ -26,7 +26,8 @@ EXCLUDE = re.compile(
     r"selbstbräuner|bräunungs|brow|augenbraue|muskeln|gelenke|"
     r"chips|schoko|praline|bonbon|lebkuchen|kaffee|fruchtgummi|kerze|\bled\b|lichterkette|deko|"
     r"\bkinder|kinder(dusch|shampoo|pflege|zahn|sonnen)|baby|bübchen|penaten|mustela|pampers|windel|säugling|neugeboren|"
-    r"stilleinlagen|stillen|kleinkind",
+    r"stilleinlagen|stillen|kleinkind|schnuller|\bavent\b|\bnuk\b|beißring|trinklern|flaschensauger|"
+    r"\d+\s*(?:-\s*\d+\s*)?monate",
     re.I,
 )
 PERFUME = re.compile(r"parfum(?!frei)|perfume|eau de |body ?mist|duftspray", re.I)

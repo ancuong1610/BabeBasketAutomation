@@ -287,6 +287,9 @@ class OfferAndFlowTest(unittest.TestCase):
         self.assertEqual(ans["type"], 7)
         self.assertEqual(repost.get(self.conn, 2)["status"], "skipped")
         self.assertEqual(ans["data"]["components"][0]["components"][0]["label"], "Đã bỏ qua")
+        # the tap stamps decided_at with the real clock; this test lives at the fixed NOW
+        self.conn.execute("UPDATE reposts SET decided_at = ? WHERE id = 2", (NOW.isoformat(timespec="seconds"),))
+        self.conn.commit()
 
         # Product 2 is excluded for cooldown_days (90), and eligible again after
         mid = repost.candidates(self.conn, REPOST_CFG, now=NOW + dt.timedelta(days=30), check=safe)
